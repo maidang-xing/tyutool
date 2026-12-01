@@ -11,7 +11,19 @@
     "dialogIconPurposeDanger": "对话框类型图标：危险操作，请谨慎确认",
     "dialogKindBadgeInfo": "信息",
     "dialogKindBadgeWarning": "警告",
-    "dialogKindBadgeDanger": "危险"
+    "dialogKindBadgeDanger": "危险",
+    "loading": "加载中…",
+    "copyFailed": "复制失败，请选中文字手动复制。",
+    "copyField": "复制{field}",
+    "cancel": "取消",
+    "refresh": "刷新",
+    "portsAvailable": "检测到 {n} 个可用串口。",
+    "baud": {
+      "label": "波特率",
+      "inputHint": "输入波特率或选择常用值",
+      "invalid": "请输入正整数波特率。",
+      "commonValues": "常用波特率"
+    }
   },
   "app": {
     "tagline": "嵌入式工具",
@@ -29,48 +41,52 @@
     "quickThemeOnSystem": "切换到亮色主题",
     "quickLang": "切换语言",
     "quickLangOnZh": "切换到 English",
-    "quickLangOnEn": "切换到简体中文"
+    "quickLangOnEn": "切换到简体中文",
+    "skipToContent": "跳到主要内容",
+    "workbench": "设备工作台"
   },
   "settings": {
     "section": "偏好",
     "title": "设置",
     "subtitle": "管理外观、语言、日志与更新等应用配置。",
     "updateCenterTitle": "更新中心",
-    "updateCenterBody": "把版本检查、更新说明和自动检查节奏集中到这里，作为设置页最优先的维护入口。",
+    "updateCenterBody": "在此检查更新、查看版本说明并设置自动检查。",
     "updateCenterVersionLabel": "当前安装",
     "appearance": "外观与语言",
-    "appearanceHint": "调整界面主题、显示语言，以及与日常使用最相关的界面偏好。",
+    "appearanceHint": "设置主题、显示语言和串口状态提示。",
     "themeLegend": "主题",
     "theme": "主题",
     "themeLight": "浅色",
     "themeDark": "深色",
     "themeSystem": "跟随系统",
     "language": "语言",
-    "languageHint": "界面显示语言，将保存在本机。",
+    "languageHint": "立即切换界面语言并保存选择。“自动”按系统或浏览器语言选择中文或英文，其他语言使用英文。",
     "serialPortIndicators": "串口活动指示",
-    "serialPortIndicatorsHint": "在侧边栏和工具箱入口显示彩色串口活动小点。",
+    "serialPortIndicatorsHint": "在侧边栏和工具箱入口显示已连接的串口及正在运行的批量任务端口数量。",
     "langZh": "简体中文",
     "langEn": "English",
     "langAuto": "自动",
-    "autoUpdate": "自动检查更新",
-    "autoUpdateHint": "应用启动时仅在距离上次成功检查超过所选间隔后静默检查。手动“检查更新”始终立即执行，不受此设置影响。",
+    "autoUpdate": "启动时检查更新",
+    "autoUpdateHint": "应用启动时，距离上次成功检查达到所选间隔才检查。发现新版本后提示，由你确认下载和安装；手动检查随时可用。",
     "autoUpdateOff": "关闭",
-    "autoUpdate1h": "每 1 小时",
-    "autoUpdate6h": "每 6 小时",
-    "autoUpdate12h": "每 12 小时",
-    "autoUpdate24h": "每 24 小时",
+    "autoUpdate1h": "最短间隔 1 小时",
+    "autoUpdate6h": "最短间隔 6 小时",
+    "autoUpdate12h": "最短间隔 12 小时",
+    "autoUpdate24h": "最短间隔 24 小时",
     "appSection": "应用日志",
     "diagnosticsTitle": "诊断与日志",
-    "diagnosticsHint": "管理调试日志与问题排查入口，方便快速定位运行问题。",
-    "serialLogsSection": "串口日志自动保存",
-    "serialLogsHint": "决定串口会话如何自动落盘，以及文件保存位置和时间戳格式。",
-    "logEnabled": "调试日志",
+    "diagnosticsHint": "设置应用诊断日志的记录方式，查看当前和历史日志文件。",
+    "serialLogsSection": "串口日志",
+    "serialLogsHint": "设置串口调试的日志显示、历史归档和自动保存。",
+    "logEnabled": "应用诊断日志",
+    "logEnabledHint": "记录应用运行和故障排查信息，关闭后停止记录，不影响串口日志。",
+    "desktopOnly": "仅桌面版可用",
     "logOn": "开启",
     "logOff": "关闭",
     "logLevel": "日志级别",
-    "logLevelHint": "仅在调试日志开启时可用",
+    "logLevelHint": "仅记录所选级别及更严重的信息。Debug、Trace 更详细，也会产生更多日志；开启应用诊断日志后可调整。",
     "about": "关于",
-    "aboutHint": "查看当前版本信息与项目许可，保留更轻量的底部信息区。",
+    "aboutHint": "查看项目许可、使用文档和风险提示。",
     "version": "tyutool · v{version}",
     "opensource": "查看开源许可",
     "docs": "使用文档",
@@ -85,6 +101,7 @@
     "logsFolderDevOpenFailed": "开发服务器未能打开日志文件夹：{detail}",
     "logsFolderWebDevOk": "知道了",
     "checkUpdate": "检查更新",
+    "dialogLoadFailed": "暂时无法打开此窗口，请再次点击按钮重试。",
     "update": {
       "dialogTitle": "检查更新",
       "currentVersion": "当前版本：v{version}",
@@ -92,6 +109,20 @@
       "latestVersionLabel": "最新版本",
       "progressLabel": "下载进度",
       "checking": "正在检查...",
+      "checkAgain": "重新检查",
+      "retry": "重试",
+      "platformHint": "请选择系统与 CPU 架构，或打开发行页面选择安装包。",
+      "platformLabel": "下载平台",
+      "choosePlatform": "选择平台",
+      "openReleasePage": "打开发行页面",
+      "downloadPackage": "下载安装包",
+      "platforms": {
+        "windows-x86_64": "Windows（x64）",
+        "linux-x86_64": "Linux（x64）",
+        "linux-aarch64": "Linux（ARM64）",
+        "darwin-x86_64": "macOS（Intel）",
+        "darwin-aarch64": "macOS（Apple Silicon）"
+      },
       "available": "可更新到 v{version}（耗时 {time}s）",
       "upToDate": "已是最新版本（耗时 {time}s）",
       "failed": "检查失败",
@@ -125,14 +156,16 @@
       "restartNow": "立即重启",
       "installing": "正在安装…",
       "toastNew": "发现新版本 v{version}，前往设置页更新",
-      "toastAction": "前往设置",
+      "toastAction": "打开更新中心",
       "toastClose": "关闭",
       "sourceGithub": "GitHub Releases",
       "sourceTuya": "Tuya OSS",
       "sourceGitee": "Gitee Releases",
       "portableHint": "当前安装方式不支持应用内更新，请到发行页下载与系统匹配的安装包（如 .deb / 便携版等）。",
       "portableDownload": "打开发行页",
-      "toastPortable": "发现新版本 v{version}。当前方式无法应用内更新，请打开发行页下载安装包。"
+      "toastPortable": "发现新版本 v{version}。当前方式无法应用内更新，请打开发行页下载安装包。",
+      "operationFailed": "更新失败：{msg}。请重试或手动下载。",
+      "installFailed": "安装失败：{msg}。请重试或手动下载。"
     },
     "viewLogs": "查看日志",
     "viewLogsHint": "直接在应用内浏览当前和历史日志文件。",
@@ -155,7 +188,12 @@
       "openWith": "打开方式...",
       "openWithTitle": "选择文本阅读器",
       "systemDefault": "系统默认程序",
-      "noOpeners": "当前未检测到可用的文本阅读器。"
+      "noOpeners": "当前未检测到可用的文本阅读器。",
+      "previousMatch": "上一个匹配",
+      "nextMatch": "下一个匹配",
+      "previousPage": "上一段",
+      "nextPage": "下一段",
+      "lineRange": "第 {start}–{end} 行，共 {total} 行"
     },
     "reportIssue": {
       "title": "报告问题",
@@ -165,7 +203,8 @@
       "linkCopied": "反馈页链接已复制到剪贴板。若浏览器未自动打开，请新建标签页粘贴访问；提交时把刚保存的日志压缩包拖入 issue 即可。",
       "privacyReminder": "日志中的授权凭据已自动掩码。提交前请再次确认压缩包内无其它敏感信息。",
       "webHint": "日志导出仅在桌面版中可用。"
-    }
+    },
+    "updateNav": "应用更新"
   },
   "flash": {
     "tool": "工具",
@@ -176,7 +215,6 @@
     "serialSection": "串口与连接",
     "serial": "串口",
     "baud": "波特率",
-    "baudCustom": "自定义",
     "chip": "芯片平台",
     "refresh": "刷新设备",
     "deviceReset": "设备复位",
@@ -211,6 +249,9 @@
       "bk7231n": "BK7231N",
       "ln882h": "LN882H",
       "gd32vw553": "GD32VW553",
+      "rtl8711daf": "RTL8711DAF",
+      "jieli-wl82": "JieLi WL82 (USB)",
+      "jieli-wl83": "JieLi WL83 (USB)",
       "t2": "T2",
       "t3": "T3",
       "t5ai": "T5AI",
@@ -272,6 +313,9 @@
     "btnAuth": "开始授权",
     "btnAuthing": "授权中…",
     "btnReadAuth": "读取授权",
+    "selectPortFirst": "请先选择串口。",
+    "operationInProgress": "操作正在进行，请等待完成或取消当前操作。",
+    "authorizationOnlyChip": "此芯片选项仅支持授权。",
     "asideAria": "状态与日志",
     "clearResult": "清除结果",
     "progress": "进度",
@@ -324,7 +368,8 @@
       "eraseDone": "擦除完成。",
       "readDone": "读取完成。",
       "authDone": "授权成功。",
-      "cancelled": "已取消。"
+      "cancelled": "已取消。",
+      "authReadDone": "授权信息读取完成，详情请查看授权信息弹窗。"
     },
     "confirm": {
       "eraseTitle": "确认擦除",
@@ -482,6 +527,27 @@
         "auth_write_skipped": "设备授权信息与待写入内容一致，无需重复写入。",
         "auth_write_sent": "授权写入命令已发送到设备。"
       }
+    },
+    "rangeExplanation": "终止地址不包含在范围内，起始和终止地址可独立修改。",
+    "segmentSummary": "文件：{size} · 范围：{range} 字节",
+    "sizeUnknown": "尚未测量",
+    "byteCount": "{count} 字节",
+    "result": {
+      "success": "操作已完成",
+      "error": "操作失败",
+      "cancelled": "操作已取消",
+      "authRead": "读取授权信息",
+      "configure": "返回配置",
+      "copyError": "复制错误",
+      "openOutput": "打开输出文件",
+      "opening": "打开中…",
+      "openFailed": "无法打开输出文件：{msg}",
+      "browserDownload": "请在浏览器下载列表中查看输出文件。",
+      "outputFile": "输出文件",
+      "details": "操作详情",
+      "expandPaths": "展开完整路径",
+      "collapsePaths": "收起路径",
+      "copyPath": "复制输出路径"
     }
   },
   "serialDebug": {
@@ -493,7 +559,6 @@
       "port": "串口",
       "refresh": "刷新端口",
       "baud": "波特率",
-      "customBaud": "自定义",
       "dataBits": "数据位",
       "parity": "校验位",
       "parityNone": "无",
@@ -519,16 +584,30 @@
       "changeRebootTarget": "更改",
       "rebootTargetDialogTitle": "选择重启控制口和芯片",
       "rebootTargetChip": "芯片类型",
-      "rebootTargetConfirm": "确认"
+      "rebootTargetConfirm": "确认",
+      "portUnavailable": "当前不可用",
+      "rememberedUnavailable": "记住的端口 {port} 当前不可用，请连接设备或选择可用端口。",
+      "noDevicesHint": "未发现串口设备，请连接设备后刷新端口。",
+      "portsFailed": "获取串口失败：{msg}"
     },
     "send": {
+      "inputLabel": "发送内容",
+      "invalidHex": "请输入至少一个完整的十六进制字节。",
+      "failed": "发送失败：{msg}。已保留输入内容，请重试。",
       "placeholder": "输入内容…",
       "sendBtn": "发送",
       "hexParseIgnored": "已忽略 {n} 个不完整字节",
-      "history": "发送历史"
+      "history": "发送历史",
+      "sending": "发送中…",
+      "openPortHint": "打开串口后即可发送。",
+      "emptyHint": "输入要发送的数据。",
+      "byteCount": "{n} 字节",
+      "crlfPreview": "追加 CRLF（2 字节）",
+      "noCrlfPreview": "不追加换行",
+      "hexPreviewIgnored": "忽略末尾 {n} 个 Hex 字符"
     },
     "chip": {
-      "addBtn": "添加过滤词",
+      "addBtn": "添加过滤标签",
       "placeholder": "关键词…",
       "regexLabel": "正则",
       "dupWarning": "该关键词已存在",
@@ -545,7 +624,13 @@
       "count": "{current} / {total}",
       "noMatch": "无匹配",
       "scopeHistory": "仅搜索已加载的历史窗口",
-      "wholeSession": "搜索整个会话"
+      "wholeSession": "搜索整个会话",
+      "scopeWindow": "当前窗口",
+      "scopeFilter": "已加载的筛选结果",
+      "context": "查看上下文",
+      "backToResults": "返回搜索结果",
+      "contextHint": "正在查看结果附近的会话日志。",
+      "failed": "无法搜索整个会话：{msg}"
     },
     "log": {
       "archiveCapped": "[tyutool] 会话归档已达到 {mib} MiB 上限，之后的日志仅实时显示、不再归档，历史、筛选和导出到此为止。",
@@ -553,7 +638,7 @@
       "waitingData": "等待数据…",
       "title": "日志",
       "pausedScroll": "滚动到底部",
-      "filterToggle": "过滤",
+      "filterToggle": "查找",
       "toggleTimestamp": "时间戳",
       "toggleDirBadge": "标签",
       "connected": "已连接 {port}，波特率 {baud}",
@@ -571,36 +656,57 @@
       "deviceResetCurrentPortClosed": "当前日志口未打开，请重新选择控制口或先打开串口调试",
       "deviceResetOk": "设备复位（DTR/RTS）已发送：{port}",
       "deviceResetFailed": "设备复位失败：{msg}",
-      "deviceResetServeOutdated": "设备复位失败：连到的仍是旧版 tyutool-cli serve（缺少重启相关消息支持），常见于 9527 被占用导致新 serve 启动失败。请关闭占用该端口的进程后重启 serve。"
+      "deviceResetServeOutdated": "设备复位失败：连到的仍是旧版 tyutool-cli serve（缺少重启相关消息支持），常见于 9527 被占用导致新 serve 启动失败。请关闭占用该端口的进程后重启 serve。",
+      "selectionHint": "文字选择仅覆盖已显示的行，跨屏日志请使用导出；文本转换包含显示的时间戳和标签。",
+      "selectionActions": "选中文字操作",
+      "history": "历史回看",
+      "historyReading": "正在回看历史",
+      "historyRange": "第 {start}–{end} 行 / 上次读取共 {total} 行",
+      "sessionStart": "跳到开头",
+      "receiving": "继续接收中",
+      "sessionClosed": "串口已关闭",
+      "newLines": "新增 {count} 行",
+      "historyEmpty": "当前会话还没有已归档的日志。",
+      "retry": "重试",
+      "archiveStopped": "本会话曾达到归档上限，之后存在未归档的数据。可在设置中提高上限继续归档，但已有缺口无法补回。",
+      "historyReady": "滚动浏览历史；点击“返回实时”跟随新数据。",
+      "historyLoading": "正在加载历史…",
+      "filterReadFailed": "无法读取筛选结果：{msg}",
+      "exporting": "正在保存…",
+      "exportSuccess": "日志已保存。",
+      "exportFailed": "保存日志失败：{error}。请检查保存位置后重试。"
     },
     "autoSave": {
       "label": "自动保存日志",
-      "description": "自动保存全部日志到本地文件",
+      "description": "将串口调试的收发文本和系统消息保存为 TXT 文件，按串口和会话分别保存。首次开启时需选择目录。",
       "dirLabel": "保存路径",
+      "dirHint": "日志保存的根目录，每个串口使用独立子目录。",
       "pickDir": "选择目录",
       "active": "自动保存中",
       "off": "自动保存",
       "errWrite": "自动保存失败: {msg}",
-      "timestamp": "每行包含时间戳",
+      "queueOverflow": "自动保存待写队列已达上限，已停止自动保存；当前文件可能不完整，实时日志仍会继续。",
+      "timestamp": "记录时间与方向",
       "timestampFmtOn": "[12:00:00.000] [RX] [数据]",
-      "timestampFmtOff": "[RX] [数据]"
+      "timestampFmtOff": "[数据]"
     },
     "logWindow": {
       "label": "日志显示行数上限",
-      "hint": "超出后会丢弃最旧的行；自动保存的文件不受影响",
+      "hint": "实时窗口最多保留的日志行数。超出后移出最旧的行，历史归档和自动保存文件不受影响。",
       "lines": "{count} 行"
     },
     "archiveLimit": {
-      "label": "会话归档大小上限",
-      "hint": "会话归档达到该大小后停止记录，已记录的内容保留；历史、筛选和导出到此为止，自动保存的文件不受影响",
+      "label": "串口历史归档上限",
+      "hint": "限制当前串口会话用于历史回看、筛选和导出的归档大小。达到上限后停止追加，已有记录保留，实时收发仍继续；自动保存的日志文件和批量烧录日志不受影响。",
       "size": "{mib} MiB"
     },
     "hexPopup": {
       "titleHex": "十六进制视图",
       "titleAscii": "ASCII 视图",
       "copy": "复制",
-      "toHex": "以 Hex 查看",
-      "toAscii": "以 ASCII 查看"
+      "toHex": "文本转 Hex",
+      "toAscii": "以文本查看",
+      "bytesPerRow": "每行 {count} 字节"
     },
     "confirm": {
       "releaseForFlashTitle": "端口冲突",
@@ -614,10 +720,38 @@
       "openFailedWith": "打开失败: {msg}",
       "sendFailed": "发送失败: {msg}",
       "portDenied": "当前端口被占用，本次未打开"
+    },
+    "history": {
+      "search": "搜索命令内容或名称…",
+      "favoritesOnly": "只看常用",
+      "unknownSettings": "参数未知",
+      "noNewline": "无换行",
+      "unknownTime": "时间未知",
+      "favorite": "收藏",
+      "unfavorite": "取消收藏",
+      "favoriteLimit": "最多保留 {count} 条常用命令，请先取消一条收藏。",
+      "deleted": "已删除命令。",
+      "nameSaved": "已保存名称。",
+      "name": "命令名称",
+      "saveName": "保存名称",
+      "delete": "删除",
+      "close": "关闭历史",
+      "preview": "完整预览",
+      "lastSent": "最近发送：{time} · 已发送 {count} 次",
+      "fill": "填入发送框",
+      "fillHint": "同时恢复模式和换行设置，准备好后再发送。",
+      "legacyHint": "这条旧记录未保存发送参数，将保留当前模式和换行设置。",
+      "keys": "↑ / ↓ 选择 · 搜索框 Enter 填入 · Esc 关闭",
+      "empty": "成功发送过的命令会显示在这里。",
+      "noMatch": "没有匹配的命令，请更换关键词或显示全部。",
+      "restoreDraft": "恢复原草稿"
     }
   },
   "batchFlashAuth": {
     "title": "批量烧录授权",
+    "lockPage": "锁定界面",
+    "unlockPage": "解锁界面",
+    "pageLockedHint": "界面已锁定，解锁后可切换到其他页面",
     "subtitle": "同时向多个串口并行烧录固件并写入授权码，最多 32 个",
     "configurationSection": "配置",
     "configurationHint": "运行批量任务前，先配置芯片、固件与授权来源",
@@ -633,7 +767,9 @@
       "reset": "重置",
       "elapsed": "已用时",
       "total": "总计",
-      "successRate": "成功率"
+      "successRate": "成功率",
+      "resetGroup": "清零{group}",
+      "resetConfirm": "确定清零累计{group}吗？当前批次结果会保留。"
     },
     "config": {
       "sharedConfig": "共享配置",
@@ -688,6 +824,11 @@
       "firmwareNetworkHint": "（可切换到『本地文件』使用离线固件）"
     },
     "toolbar": {
+      "currentMode": "本次操作：{mode}",
+      "modeFlashOnly": "仅烧录",
+      "modeAuthOnly": "仅授权",
+      "modeFlashThenAuth": "先烧录，再授权",
+      "excelValidationPending": "正在验证授权表，请稍候。",
       "autoAssign": "自动分配",
       "filter": "串口过滤",
       "start": "全部开始",
@@ -705,7 +846,8 @@
       "excelInvalid": "授权表无效，请修复或重新选择文件",
       "readAll": "全部读取",
       "readAllHint": "读取所有串口的 MAC 和授权状态",
-      "readAllBusy": "任务进行中，不可读取"
+      "readAllBusy": "任务进行中，不可读取",
+      "archiveInProgress": "正在归档"
     },
     "slot": {
       "port": "串口",
@@ -729,7 +871,9 @@
       "cancelledAfterWriteBadge": "授权写入状态不确定",
       "cancelledAfterWriteLabel": "授权命令可能已发往设备，也可能尚未发送；写入结果未经验证。KV 可覆盖、OTP 永久写入。请物理隔离并人工核查。",
       "cancelledAfterWriteError": "取消时授权命令可能已发送 — 设备状态未经验证",
-      "emptyHintNoPorts": "未检测到串口；请插入设备后点击自动分配"
+      "emptyHintNoPorts": "未检测到串口；请插入设备后点击自动分配",
+      "scanRetry": "请刷新端口重试，已有端口列表会保留。",
+      "emptyFiltered": "当前可用端口已被屏蔽，请检查屏蔽列表后重新分配。"
     },
     "defaultMacError": "设备 MAC 未烧写（出厂默认值），请先烧写 MAC 再授权",
     "errors": {
@@ -844,6 +988,7 @@
     "batchFlashAuth": {
       "name": "批量烧录授权",
       "desc": "同时向多个串口并行烧录固件并写入授权码，最多 32 个"
-    }
+    },
+    "openTool": "进入工作台"
   }
 }

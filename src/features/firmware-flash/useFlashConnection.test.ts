@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import { computed, ref } from "vue";
+import { computed, ref, effectScope, nextTick } from "vue";
+import { serialPortDiscovery } from "@/features/serial-port-indicators/discovery";
 import type { ComputedRef } from "vue";
 
 // ── Hoisted mock fns (must exist when hoisted vi.mock factories run) ──
@@ -58,6 +59,41 @@ function makeDeps(overrides: Partial<FlashConnectionDeps> = {}) {
 }
 
 describe("useFlashConnection", () => {
+  it.each([true, false])(
+    "coalesces pending refreshes and exposes completion feedback (Tauri=%s)",
+    async (tauri) => {
+      vi.mocked(isTauriRuntime).mockReturnValue(tauri);
+      const enumerate = tauri ? invoke : listPorts;
+      let finish!: (ports: unknown[]) => void;
+      enumerate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const { deps } = makeDeps();
+      const c = useFlashConnection(deps);
+      const first = c.refreshDevice();
+      const second = c.refreshDevice();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(enumerate).toHaveBeenCalledOnce();
+      expect(c.portsRefreshing.value).toBe(true);
+      finish([{ path: "COM3" }]);
+      await Promise.all([first, second]);
+      expect(c.portsRefreshing.value).toBe(false);
+      expect(c.portsScanned.value).toBe(true);
+      expect(c.portsRefreshError.value).toBe("");
+      expect(c.serialPortOptions.value).toHaveLength(1);
+      enumerate.mockRejectedValueOnce(new Error("Enumeration denied"));
+      await c.refreshDevice();
+      expect(c.portsRefreshError.value).toBeTruthy();
+      enumerate.mockResolvedValueOnce([{ path: "COM4" }]);
+      await c.refreshDevice();
+      expect(c.portsRefreshError.value).toBe("");
+      expect(c.serialPortOptions.value[0].value).toBe("COM4");
+    },
+  );
+
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
@@ -180,6 +216,20 @@ describe("useFlashConnection", () => {
     expect(autoConnected.value).toBe(false);
     const pm = usePortManagerStore();
     expect(pm.currentOwner("/dev/ttyUSB0")).toBe("flash");
+  });
+
+  it("connect skips serial check_port_available_cmd for JieLi USB auto port", async () => {
+    const { deps, connected, selectedSerialPort, selectedChipId } = makeDeps();
+    selectedChipId.value = "jieli-wl82";
+    selectedSerialPort.value = "auto";
+    const c = useFlashConnection(deps);
+    await c.connect();
+    expect(invoke).not.toHaveBeenCalledWith(
+      "check_port_available_cmd",
+      expect.anything(),
+    );
+    expect(connected.value).toBe(true);
+    expect(usePortManagerStore().currentOwner("auto")).toBe("flash");
   });
 
   it("connect (Tauri) aborts when the port is reported busy", async () => {
@@ -305,6 +355,17 @@ describe("useFlashConnection", () => {
     });
   });
 
+  it("deviceReset (Tauri) routes JieLi USB reset with auto port without COM port", async () => {
+    const { deps, selectedSerialPort, selectedChipId } = makeDeps();
+    selectedChipId.value = "jieli-wl83";
+    selectedSerialPort.value = "";
+    const c = useFlashConnection(deps);
+    await c.deviceReset();
+    expect(invoke).toHaveBeenCalledWith("device_reset_cmd", {
+      args: { port: "auto", chipId: "JIELI-WL83" },
+    });
+  });
+
   it("deviceReset (web) calls wsTransport.deviceReset", async () => {
     vi.mocked(isTauriRuntime).mockReturnValue(false);
     const { deps, selectedSerialPort } = makeDeps();
@@ -353,4 +414,37 @@ describe("useFlashConnection", () => {
     await c.deviceReset();
     expect(appendLog).toHaveBeenCalled();
   });
+});
+
+it("defers device-event enumeration while a flash operation is busy", async () => {
+  setActivePinia(createPinia());
+  vi.mocked(isTauriRuntime).mockReturnValue(true);
+  let changed!: () => void;
+  const stop = vi.fn();
+  const subscribe = vi
+    .spyOn(serialPortDiscovery, "subscribe")
+    .mockImplementation((callback) => {
+      changed = callback;
+      return stop;
+    });
+  const scope = effectScope();
+  const { deps, busyRef, selectedSerialPort } = makeDeps();
+  selectedSerialPort.value = "COM3";
+  busyRef.value = true;
+  invoke.mockResolvedValue([{ path: "COM4" }]);
+  scope.run(() => useFlashConnection(deps));
+  const before = invoke.mock.calls.length;
+  changed();
+  await nextTick();
+  expect(invoke.mock.calls.length).toBe(before);
+  expect(selectedSerialPort.value).toBe("COM3");
+  busyRef.value = false;
+  await nextTick();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(invoke.mock.calls.length).toBe(before + 1);
+  expect(selectedSerialPort.value).toBe("COM4");
+  scope.stop();
+  expect(stop).toHaveBeenCalledOnce();
+  subscribe.mockRestore();
+  serialPortDiscovery.invalidate();
 });

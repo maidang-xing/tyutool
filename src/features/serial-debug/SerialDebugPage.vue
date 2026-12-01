@@ -12,7 +12,7 @@ useSerialAutoSave(s);
 </script>
 
 <template>
-  <div class="flex min-h-0 min-w-0 w-full flex-1 flex-col gap-2">
+  <div class="flex min-h-0 min-w-0 w-full flex-1 flex-col gap-1.5">
     <SerialDebugConnectionBar />
     <SerialDebugLogView
       :hexView="s.hexView"

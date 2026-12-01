@@ -1,69 +1,45 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { useFirmwareFlashContext } from "../context";
 import TySelect, { type TySelectOption } from "@/components/TySelect.vue";
 import TyConnectionBar from "@/components/TyConnectionBar.vue";
+import TyBaudRateInput from "@/components/TyBaudRateInput.vue";
 
 const { t } = useI18n();
 const ctx = useFirmwareFlashContext();
 
-// Only destructure actions (functions) — ref state must be accessed via ctx.xxx
-// to preserve Pinia reactive() wrapper (destructuring unwraps refs into snapshots).
-const { refreshDevice } = ctx;
-
 /** True when the authorize tab is active — baud rate then controls auth baud. */
 const isAuthTab = computed(() => ctx.activeTab === "authorize");
 
-const baudIsCustom = ref(
-  !(ctx.BAUD_RATE_OPTIONS as readonly number[]).includes(ctx.selectedBaudRate),
-);
-
-const baudSelectVal = computed({
-  get() {
-    if (isAuthTab.value) {
-      return String(ctx.selectedAuthBaudRate);
-    }
-    return baudIsCustom.value ? "custom" : String(ctx.selectedBaudRate);
-  },
+const authBaudSelectVal = computed({
+  get: () => String(ctx.selectedAuthBaudRate),
   set(val: string) {
-    if (isAuthTab.value) {
-      // Auth baud only has standard options — no custom entry.
-      ctx.selectedAuthBaudRate = Number(val);
-      return;
-    }
-    if (val === "custom") {
-      baudIsCustom.value = true;
-    } else {
-      baudIsCustom.value = false;
-      ctx.selectedBaudRate = Number(val);
-    }
+    ctx.selectedAuthBaudRate = Number(val);
   },
 });
 
 const serialPortOptions = computed<TySelectOption[]>(() => {
-  if (ctx.SERIAL_PORT_OPTIONS.length === 0) {
-    return [
-      { value: "", label: t("flash.noPortsPlaceholder"), disabled: true },
-    ];
-  }
-  return ctx.SERIAL_PORT_OPTIONS.map((p) => ({
+  const realPorts: TySelectOption[] = ctx.SERIAL_PORT_OPTIONS.map((p) => ({
     value: p.value,
     label: p.label,
     ...(p.optionTooltip ? { optionTooltip: p.optionTooltip } : {}),
   }));
+  if (ctx.isPortFreeChipId(ctx.selectedChipId) && !isAuthTab.value) {
+    return [
+      { value: "auto", label: "USB Mass Storage (Auto)" },
+      ...realPorts,
+    ];
+  }
+  if (realPorts.length === 0) {
+    return [
+      { value: "", label: t("flash.noPortsPlaceholder"), disabled: true },
+    ];
+  }
+  return realPorts;
 });
 
-const baudOptions = computed<TySelectOption[]>(() => [
-  { value: "custom", label: t("flash.baudCustom") },
-  ...(ctx.BAUD_RATE_OPTIONS as readonly number[]).map((b) => ({
-    value: String(b),
-    label: String(b),
-  })),
-]);
-
-/** For authorize tab: standard options only, no custom entry. */
-const baudOptionsNoCustom = computed<TySelectOption[]>(() =>
+const standardBaudOptions = computed<TySelectOption[]>(() =>
   (ctx.BAUD_RATE_OPTIONS as readonly number[]).map((b) => ({
     value: String(b),
     label: String(b),
@@ -78,7 +54,15 @@ const chipOptions = computed<TySelectOption[]>(() =>
 );
 
 const serialPortValue = computed({
-  get: () => ctx.selectedSerialPort,
+  get: () => {
+    if (ctx.isPortFreeChipId(ctx.selectedChipId)) {
+      if (isAuthTab.value) {
+        return ctx.selectedSerialPort === "auto" ? "" : ctx.selectedSerialPort;
+      }
+      return ctx.selectedSerialPort || "auto";
+    }
+    return ctx.selectedSerialPort;
+  },
   set: (val: string) => {
     ctx.selectedSerialPort = val;
   },
@@ -87,7 +71,14 @@ const serialPortValue = computed({
 const chipValue = computed({
   get: () => ctx.selectedChipId,
   set: (val: string) => {
+    const wasPortFree = ctx.isPortFreeChipId(ctx.selectedChipId);
+    const willBePortFree = ctx.isPortFreeChipId(val);
     ctx.selectedChipId = val;
+    if (!wasPortFree && willBePortFree && !isAuthTab.value) {
+      ctx.selectedSerialPort = "auto";
+    } else if (wasPortFree && !willBePortFree && ctx.selectedSerialPort === "auto") {
+      ctx.selectedSerialPort = ctx.SERIAL_PORT_OPTIONS[0]?.value ?? "";
+    }
   },
 });
 </script>
@@ -129,8 +120,12 @@ const chipValue = computed({
           v-model="serialPortValue"
           :options="serialPortOptions"
           :disabled="ctx.busy"
-          class="w-auto min-w-[8.5rem] max-w-[16rem]"
-          @open="refreshDevice"
+          :aria-describedby="
+            ctx.portsRefreshing || ctx.portsRefreshError
+              ? 'flash-port-feedback'
+              : undefined
+          "
+          class="w-[13rem] min-w-0"
         />
       </div>
 
@@ -142,23 +137,21 @@ const chipValue = computed({
         >
           {{ isAuthTab ? t("flash.authBaud") : t("flash.baud") }}
         </label>
-        <TySelect
+        <TyBaudRateInput
+          v-if="!isAuthTab"
           id="baud-rate"
-          v-model="baudSelectVal"
-          :options="isAuthTab ? baudOptionsNoCustom : baudOptions"
+          v-model="ctx.selectedBaudRate"
+          :options="ctx.BAUD_RATE_OPTIONS"
           :disabled="ctx.busy"
           class="w-[8rem] min-w-0"
         />
-        <input
-          v-if="baudIsCustom && !isAuthTab"
-          id="baud-rate-custom"
-          v-model.number="ctx.selectedBaudRate"
-          type="number"
-          min="300"
-          max="4000000"
-          step="1"
-          class="conn-select w-[6.5rem] min-w-0 text-sm"
+        <TySelect
+          v-else
+          id="baud-rate"
+          v-model="authBaudSelectVal"
+          :options="standardBaudOptions"
           :disabled="ctx.busy"
+          class="w-[8rem] min-w-0"
         />
       </div>
 
@@ -177,6 +170,22 @@ const chipValue = computed({
           :disabled="ctx.busy"
           class="min-w-0 w-[9rem] max-w-[13rem]"
         />
+      </div>
+      <div
+        v-if="ctx.portsRefreshing || ctx.portsRefreshError"
+        id="flash-port-feedback"
+        class="w-full flex flex-wrap items-center gap-2 text-xs text-[var(--ty-text-muted)]"
+        :class="{
+          'sr-only':
+            ctx.portsRefreshing && ctx.portsScanned && !ctx.portsRefreshError,
+        }"
+      >
+        <span v-if="ctx.portsRefreshing" role="status">{{
+          t("common.loading")
+        }}</span>
+        <span v-else-if="ctx.portsRefreshError" role="alert">{{
+          ctx.portsRefreshError
+        }}</span>
       </div>
     </template>
   </TyConnectionBar>

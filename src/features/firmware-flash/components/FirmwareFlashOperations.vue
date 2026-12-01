@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import { useFirmwareFlashContext } from "../context";
 import { chipManifest } from "../chip-manifests";
 import type { ErasePresetKind } from "../types";
 import { toRef } from "vue";
 import FlashSegmentTable from "./FlashSegmentTable.vue";
+import { useCopyFeedback } from "@/composables/useCopyFeedback";
 import TySecretInput from "@/components/TySecretInput.vue";
 import { useAddrRangeError } from "../useAddrRangeError";
+import { authorizeCredentialErrors } from "../validate-operation";
 
 const { t, locale } = useI18n();
 const ctx = useFirmwareFlashContext();
@@ -33,23 +35,18 @@ const {
   startAuthRead,
 } = ctx;
 
-const credentialsCopied = ref(false);
-let credentialsCopiedTimer: ReturnType<typeof setTimeout> | undefined;
-
-async function copyCredentials() {
+const {
+  state: copyState,
+  message: copyMessage,
+  copy,
+  reset: resetCopy,
+} = useCopyFeedback();
+const credentialsCopied = computed(() => copyState.value === "copied");
+watch(() => [ctx.authorizeUuid, ctx.authorizeAuthKey], resetCopy);
+function copyCredentials() {
   const uuid = ctx.authorizeUuid.trim();
   const key = ctx.authorizeAuthKey.trim();
-  if (!uuid && !key) return;
-  try {
-    await navigator.clipboard.writeText(`${uuid}\n${key}`);
-    credentialsCopied.value = true;
-    clearTimeout(credentialsCopiedTimer);
-    credentialsCopiedTimer = setTimeout(() => {
-      credentialsCopied.value = false;
-    }, 1400);
-  } catch {
-    // Clipboard API unavailable — silent.
-  }
+  if (uuid || key) void copy(`${uuid}\n${key}`);
 }
 
 /** i18n key for each erase preset kind. */
@@ -76,6 +73,41 @@ const { message: readAddrError } = useAddrRangeError(
   toRef(ctx, "readStartAddr"),
   toRef(ctx, "readEndAddr"),
 );
+
+const tabsRef = ref<HTMLElement | null>(null);
+const tabId = `flash-ops-${useId()}`;
+function focusConfiguration(): void {
+  const tab = tabsRef.value?.querySelector<HTMLButtonElement>(
+    '[aria-selected="true"]',
+  );
+  tab?.focus({ preventScroll: true });
+  tab?.scrollIntoView({ block: "nearest" });
+}
+defineExpose({ focusConfiguration });
+function onTabKey(event: KeyboardEvent): void {
+  if (
+    !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) ||
+    ctx.busy
+  )
+    return;
+  event.preventDefault();
+  const tabs = ctx.tabList;
+  const current = tabs.findIndex((tab) => tab.id === ctx.activeTab);
+  const next =
+    event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? tabs.length - 1
+        : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) %
+          tabs.length;
+  ctx.activeTab = tabs[next].id;
+  tabsRef.value
+    ?.querySelectorAll<HTMLButtonElement>("[role=tab]")
+    [next]?.focus();
+}
+const credentialErrors = computed(() =>
+  authorizeCredentialErrors(ctx.authorizeUuid, ctx.authorizeAuthKey),
+);
 </script>
 
 <template>
@@ -83,51 +115,68 @@ const { message: readAddrError } = useAddrRangeError(
     <section
       class="ops-card flex min-w-0 flex-col lg:min-h-0 lg:flex-1 lg:overflow-hidden"
     >
-      <!-- 卡片头部 -->
-      <div class="ops-card-header flex items-center gap-2.5 px-3.5 py-2.5">
-        <div
-          class="ops-header-icon flex size-8 shrink-0 items-center justify-center rounded-lg"
-          aria-hidden="true"
-        >
-          <FontAwesomeIcon :icon="['fas', 'microchip']" class="size-4" />
-        </div>
-        <div class="min-w-0">
+      <!-- 卡片头部与操作选项卡 -->
+      <div class="ops-card-header flex flex-col gap-2.5 px-3.5 py-3.5">
+        <div class="flex items-center gap-2.5">
+          <div
+            class="ops-header-icon flex size-8 shrink-0 items-center justify-center rounded-lg"
+            aria-hidden="true"
+          >
+            <FontAwesomeIcon :icon="['fas', 'microchip']" class="size-4" />
+          </div>
           <p class="ty-block-label">{{ t("flash.deviceOps") }}</p>
-          <p class="mt-0.5 text-xs text-[var(--ty-text-muted)]">
-            {{ t("flash.deviceOpsHint") }}
-          </p>
+        </div>
+
+        <div
+          class="ops-tabs flex w-full min-w-0 items-center gap-1"
+          ref="tabsRef"
+          role="tablist"
+          @keydown="onTabKey"
+          :aria-label="t('flash.tabsAria')"
+        >
+          <button
+            v-for="tab in ctx.tabList"
+            :key="tab.id"
+            type="button"
+            role="tab"
+            :id="`${tabId}-${tab.id}`"
+            :aria-controls="`${tabId}-${tab.id}-panel`"
+            :tabindex="ctx.activeTab === tab.id ? 0 : -1"
+            :aria-selected="ctx.activeTab === tab.id"
+            class="ops-tab min-w-0 flex-1 px-2.5 py-2 text-sm transition-colors"
+            :class="
+              ctx.activeTab === tab.id ? 'ops-tab-active' : 'ops-tab-inactive'
+            "
+            :disabled="ctx.busy"
+            @click="ctx.activeTab = tab.id"
+          >
+            {{ tab.label }}
+          </button>
         </div>
       </div>
 
-      <!-- Tab 选项卡 -->
-      <div
-        class="ops-tabs mx-3 mb-3 flex gap-1 rounded-xl p-1"
-        role="tablist"
-        :aria-label="t('flash.tabsAria')"
+      <p
+        v-if="copyMessage"
+        :role="copyState === 'failed' ? 'alert' : 'status'"
+        class="mx-3 mb-2 text-xs"
+        :class="
+          copyState === 'failed'
+            ? 'text-[var(--ty-danger)]'
+            : 'text-[var(--ty-success)]'
+        "
       >
-        <button
-          v-for="tab in ctx.tabList"
-          :key="tab.id"
-          type="button"
-          role="tab"
-          :aria-selected="ctx.activeTab === tab.id"
-          class="ops-tab flex-1 rounded-lg px-3 py-1.5 text-sm font-medium transition-all duration-200"
-          :class="
-            ctx.activeTab === tab.id ? 'ops-tab-active' : 'ops-tab-inactive'
-          "
-          :disabled="ctx.busy"
-          @click="ctx.activeTab = tab.id"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
-
+        {{ copyMessage }}
+      </p>
       <!-- 内容区 -->
-      <div class="px-3.5 pb-3.5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
+      <div
+        class="relative px-3.5 pb-3.5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto"
+      >
         <div class="space-y-3">
           <!-- 烧录 Tab -->
           <div
             v-show="ctx.activeTab === 'flash'"
+            :id="`${tabId}-flash-panel`"
+            :aria-labelledby="`${tabId}-flash`"
             class="space-y-3"
             role="tabpanel"
           >
@@ -151,6 +200,8 @@ const { message: readAddrError } = useAddrRangeError(
           <!-- 擦除 Tab -->
           <div
             v-show="ctx.activeTab === 'erase'"
+            :id="`${tabId}-erase-panel`"
+            :aria-labelledby="`${tabId}-erase`"
             class="space-y-3"
             role="tabpanel"
           >
@@ -168,6 +219,10 @@ const { message: readAddrError } = useAddrRangeError(
                   }}</label>
                   <input
                     id="erase-start"
+                    :aria-invalid="!!eraseAddrError"
+                    :aria-describedby="
+                      eraseAddrError ? 'erase-range-error' : undefined
+                    "
                     v-model="ctx.eraseStartAddr"
                     type="text"
                     class="ops-text-input w-full font-mono py-1.5"
@@ -183,6 +238,9 @@ const { message: readAddrError } = useAddrRangeError(
                   }}</label>
                   <input
                     id="erase-end"
+                    :aria-describedby="
+                      eraseAddrError ? 'erase-range-error' : undefined
+                    "
                     v-model="ctx.eraseEndAddr"
                     type="text"
                     class="ops-text-input w-full font-mono py-1.5"
@@ -196,6 +254,7 @@ const { message: readAddrError } = useAddrRangeError(
               </div>
               <p
                 v-if="eraseAddrError"
+                id="erase-range-error"
                 class="mt-1.5 text-xs leading-snug text-[var(--ty-danger)]"
                 role="alert"
               >
@@ -253,6 +312,8 @@ const { message: readAddrError } = useAddrRangeError(
           <!-- 读取 Tab -->
           <div
             v-show="ctx.activeTab === 'read'"
+            :id="`${tabId}-read-panel`"
+            :aria-labelledby="`${tabId}-read`"
             class="space-y-3"
             role="tabpanel"
           >
@@ -266,6 +327,7 @@ const { message: readAddrError } = useAddrRangeError(
               >
                 <input
                   id="read-dir"
+                  :title="ctx.readDir"
                   v-model="ctx.readDir"
                   type="text"
                   readonly
@@ -333,6 +395,10 @@ const { message: readAddrError } = useAddrRangeError(
                   }}</label>
                   <input
                     id="read-start"
+                    :aria-invalid="!!readAddrError"
+                    :aria-describedby="
+                      readAddrError ? 'read-range-error' : undefined
+                    "
                     v-model="ctx.readStartAddr"
                     type="text"
                     class="ops-text-input w-full font-mono py-1.5"
@@ -348,6 +414,9 @@ const { message: readAddrError } = useAddrRangeError(
                   }}</label>
                   <input
                     id="read-end"
+                    :aria-describedby="
+                      readAddrError ? 'read-range-error' : undefined
+                    "
                     v-model="ctx.readEndAddr"
                     type="text"
                     class="ops-text-input w-full font-mono py-1.5"
@@ -361,6 +430,7 @@ const { message: readAddrError } = useAddrRangeError(
               </div>
               <p
                 v-if="readAddrError"
+                id="read-range-error"
                 class="mt-1.5 text-xs leading-snug text-[var(--ty-danger)]"
                 role="alert"
               >
@@ -378,6 +448,8 @@ const { message: readAddrError } = useAddrRangeError(
           <!-- 授权 Tab -->
           <div
             v-show="ctx.activeTab === 'authorize'"
+            :id="`${tabId}-authorize-panel`"
+            :aria-labelledby="`${tabId}-authorize`"
             class="space-y-3"
             role="tabpanel"
           >
@@ -409,7 +481,19 @@ const { message: readAddrError } = useAddrRangeError(
                 :placeholder="t('flash.uuidPh')"
                 :disabled="ctx.busy"
                 no-copy
+                :aria-invalid="!!credentialErrors.uuid"
+                :ariaDescribedby="
+                  credentialErrors.uuid ? 'auth-uuid-error' : undefined
+                "
               />
+              <p
+                v-if="credentialErrors.uuid"
+                id="auth-uuid-error"
+                class="mt-1 text-xs text-[var(--ty-danger)]"
+                role="alert"
+              >
+                {{ credentialErrors.uuid }}
+              </p>
             </div>
             <div>
               <label for="auth-key" class="ops-field-label mb-1.5 block">{{
@@ -421,7 +505,19 @@ const { message: readAddrError } = useAddrRangeError(
                 :placeholder="t('flash.authKeyPh')"
                 :disabled="ctx.busy"
                 no-copy
+                :aria-invalid="!!credentialErrors.authKey"
+                :ariaDescribedby="
+                  credentialErrors.authKey ? 'auth-key-error' : undefined
+                "
               />
+              <p
+                v-if="credentialErrors.authKey"
+                id="auth-key-error"
+                class="mt-1 text-xs text-[var(--ty-danger)]"
+                role="alert"
+              >
+                {{ credentialErrors.authKey }}
+              </p>
             </div>
             <label
               class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ty-text-muted)]"
@@ -442,9 +538,12 @@ const { message: readAddrError } = useAddrRangeError(
                   : 'text-[var(--ty-text-muted)]'
               "
               :disabled="
-                ctx.busy || (!ctx.authorizeUuid && !ctx.authorizeAuthKey)
+                ctx.busy ||
+                copyState === 'copying' ||
+                (!ctx.authorizeUuid && !ctx.authorizeAuthKey)
               "
               :title="t('flash.copyCredentials')"
+              :aria-label="t('flash.copyCredentials')"
               @click="copyCredentials"
             >
               <FontAwesomeIcon

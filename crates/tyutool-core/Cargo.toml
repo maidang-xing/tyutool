@@ -5,6 +5,9 @@ edition = "2021"
 description = "Shared flash/erase plugin registry and serial helpers for tyutool CLI and GUI"
 
 [features]
+# Native serial device notifications. GUI and dev-serve enable this; bridge
+# leaves it off. Linux uses inotify, keeping CLI musl builds libudev-free.
+serial-hotplug = ["dep:libc", "dep:windows-sys", "dep:core-foundation-sys", "dep:io-kit-sys"]
 # Enables libudev-backed port enumeration on Linux (GUI / glibc builds only).
 # CLI musl builds and CI must leave this disabled; the Tauri shell enables it.
 libudev = ["serialport/libudev"]
@@ -45,8 +48,8 @@ ts-rs = ["dep:ts-rs"]
 mock-chip = []
 # Enables downloading the on-demand RAM loader assets (`ram_loader`) over HTTPS when
 # they are not already cached. Every *shipped* binary that can flash must enable it
-# (tyutool-cli, src-tauri, tyutool-bridge) — LN882H and GD32VW553 cannot be flashed
-# without their loader, and nothing embeds it any more. Leaving it off keeps the crate
+# (tyutool-cli, src-tauri, tyutool-bridge) — LN882H, GD32VW553 and RTL8711DAF cannot
+# be flashed without their loader, and nothing embeds it any more. Leaving it off keeps the crate
 # HTTP-free and restricts `ram_loader::resolve` to the local cache and
 # `TYUTOOL_RAM_LOADER_DIR`: that is the right shape for tyutool-serve (a dev shim whose
 # only binary, tyutool-cli, already turns the feature on) and for tests.
@@ -70,14 +73,14 @@ tempfile = "3"
 # manifests to prove none of them enables `mock-chip`. 0.8 is already in the
 # workspace lock (tyutool-bridge's dev-dependencies), so no new version enters
 # the tree.
-toml = "0.8"
+toml = "1.1"
 
 [dependencies]
 regex = "1"
 # Resolves the user cache directory the RAM loader assets are cached in
 # (`ram_loader::cache_dir`). Already in the workspace lock (tyutool-cli, tyutool-bridge),
 # so it adds no version to the tree.
-dirs = "6"
+dirs = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -89,10 +92,20 @@ md-5 = "0.11"
 # GD32VW553 verifies a write by having the device SHA-256 what it stored; the same
 # RustCrypto family as md-5 above, and already in the workspace lock.
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 ts-rs = { version = "12", optional = true }
 # Downloads the RAM loader assets; see the `download` feature. rustls rather than
 # native-tls so the CLI's musl builds keep working, matching tyutool-cli's own copy.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"], optional = true }
-calamine = { version = "0.26", features = ["dates"], optional = true }
+calamine = { version = "0.37", features = ["dates"], optional = true }
 rust_xlsxwriter = { version = "0.99", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = { version = "0.8", optional = true }
+io-kit-sys = { version = "0.4", optional = true }

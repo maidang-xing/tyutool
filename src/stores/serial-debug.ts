@@ -11,12 +11,19 @@ import {
   FILTER_LIVE_REFRESH_MS,
   FILTER_PAGE_SIZE,
   MAX_PENDING_LINE_BYTES,
-  MAX_SEND_HISTORY,
+  MAX_FAVORITE_COMMANDS,
   MAX_VISIBLE_LOG_WINDOW_LINES,
   DEFAULT_VISIBLE_LOG_WINDOW_LINES,
   DEFAULT_ARCHIVE_LIMIT_MIB,
+  AUTO_SAVE_QUEUE_MAX_CHARS,
+  AUTO_SAVE_QUEUE_MAX_LINES,
 } from "@/features/serial-debug/constants";
 import { useSerialDebugHistory } from "@/features/serial-debug/useSerialDebugHistory";
+import {
+  limitSendHistory,
+  recordSendHistory,
+  sendHistoryKey,
+} from "@/features/serial-debug/send-history";
 import {
   chipManifest,
   rustPluginIdForChip,
@@ -41,6 +48,7 @@ import type {
   DebugLogLine,
   HexBytesPerRow,
   SendMode,
+  SendHistoryEntry,
   SerialDebugFilterLinePage,
   SerialDebugFilterStats,
   SerialDebugFilterUpdatePayload,
@@ -184,6 +192,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
   // at 20000). DebugLogLine objects are never mutated after creation, so deep
   // reactivity buys nothing. In-place writers must call triggerRef(lines).
   const lines = shallowRef<DebugLogLine[]>([]);
+  const pendingPreview = shallowRef<DebugLogLine[]>([]);
   const hexView = ref(false);
   const hexBytesPerRow = ref<HexBytesPerRow>(DEFAULT_HEX_BYTES_PER_ROW);
   const ansiEnabled = ref(true);
@@ -193,12 +202,17 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
   // logWindowLines: that bounds what the UI keeps in memory, this bounds what
   // is written to disk.
   const archiveLimitMib = ref(DEFAULT_ARCHIVE_LIMIT_MIB);
+  // Keep the warning until clear: raising the cap cannot restore a missing interval.
+  const archiveLimitReached = ref(false);
+  const receivedLineCount = ref(0);
   const showTimestamp = ref(true);
   const showDirBadge = ref(true);
   const filterStatsById = ref<Record<string, SerialDebugFilterStats>>({});
   const filterPagesById = ref<Record<string, SerialDebugFilterLinePage>>({});
   const archiveSessionRevision = ref(0);
   const activeFilterLoading = ref(false);
+  const filterReadError = ref<string | null>(null);
+  const filterRetryKind = ref<"older" | "tail">("tail");
   const activeFilterFullyLoaded = ref(false);
   /**
    * The user paged the active filter window backwards, so it no longer sits on
@@ -237,6 +251,12 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
   // backfilled from the Rust-side session archive by
   // `useSerialAutoSave.backfillFromArchive`, which is the full record.
   const pendingAutoSaveLines: PendingAutoSaveLine[] = [];
+  let pendingAutoSaveEstimatedChars = 0;
+  let autoSaveQueueOverflowed = false;
+  let autoSaveQueueReady:
+    ((stats: { queueCount: number; estimatedChars: number }) => void) | null =
+    null;
+  let autoSaveQueueOverflow: (() => void) | null = null;
   let nextAutoSaveSeq = 1;
   const filterRequestGeneration = ref(0);
   // Where the backfilled half of the current auto-save file ends: the archive
@@ -258,6 +278,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     sessionAutoSavePath,
     () => {
       autoSaveBackfilledUntil = null;
+      if (sessionAutoSavePath.value !== null) autoSaveQueueOverflowed = false;
     },
     { flush: "sync" },
   );
@@ -279,6 +300,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     tx: createPendingBuffer(),
     rx: createPendingBuffer(),
   };
+  const pendingPreviewTsMs: Record<"tx" | "rx", number> = { tx: 0, rx: 0 };
   const queuedChunks: DebugChunk[] = [];
   let chunkFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let activeFilterRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -288,7 +310,20 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
   const sendMode = ref<SendMode>("ascii");
   const sendAppendCrlf = ref(true);
   const sendInput = ref("");
-  const sendHistory = ref<string[]>([]);
+  const sendHistory = ref<SendHistoryEntry[]>([]);
+  const sending = ref(false);
+  const sendError = ref<
+    { kind: "invalidHex" } | { kind: "failed"; message: string } | null
+  >(null);
+  let sendDraftRevision = 0;
+  watch(
+    [sendInput, sendMode, sendAppendCrlf],
+    () => {
+      sendDraftRevision += 1;
+      sendError.value = null;
+    },
+    { flush: "sync" },
+  );
 
   // ── hex popup ────────────────────────────────────────────────────────
   const hexPopup = ref<{
@@ -325,6 +360,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     historyEndLineNo,
     historyTotalLines,
     historyLoading,
+    historyError,
     historyAtSessionStart,
     historyAtArchiveEnd,
     historyEntryOffsetLines,
@@ -332,13 +368,14 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     loadOlderHistory,
     loadNewerHistory,
     jumpToSessionStart,
+    jumpToLine,
     exitHistoryMode,
   } = useSerialDebugHistory({
     readSessionPage: (start, limit) => transport.readSessionPage(start, limit),
     archiveLineId: (lineNo) => archiveLineId(lineNo),
     historyBudget: () => logWindowLines.value,
     reportError: (msg) => {
-      void appendSysLine(t("serialDebug.log.historyLoadFailed", { msg }));
+      rLog.warn(`[serial-debug] history read failed: ${msg}`);
     },
   });
 
@@ -480,7 +517,8 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     line: DebugLogLine,
     archivedBefore: number,
   ): PendingAutoSaveLine | null {
-    if (sessionAutoSavePath.value === null) return null;
+    if (sessionAutoSavePath.value === null || autoSaveQueueOverflowed)
+      return null;
     // The backfill's own discard pass only sees what is queued when it runs; a
     // line archived before the snapshot can still be delivered after it (the
     // event and the snapshot read are separate round trips), so the same
@@ -491,15 +529,27 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     ) {
       return null;
     }
+    const estimatedChars = line.text.length + 48;
+    if (
+      pendingAutoSaveLines.length >= AUTO_SAVE_QUEUE_MAX_LINES ||
+      pendingAutoSaveEstimatedChars + estimatedChars > AUTO_SAVE_QUEUE_MAX_CHARS
+    ) {
+      autoSaveQueueOverflowed = true;
+      autoSave.value = false;
+      autoSaveQueueOverflow?.();
+      return null;
+    }
     const entry: PendingAutoSaveLine = {
       direction: line.direction,
       tsMs: line.tsMs,
       text: line.text,
       seq: nextAutoSaveSeq++,
-      estimatedChars: line.text.length + 48,
+      estimatedChars,
       archivedBefore,
     };
     pendingAutoSaveLines.push(entry);
+    pendingAutoSaveEstimatedChars += estimatedChars;
+    autoSaveQueueReady?.(pendingAutoSaveStats());
     return entry;
   }
 
@@ -518,6 +568,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       rawBytes,
     };
     lines.value.push(line);
+    receivedLineCount.value++;
     const entry = enqueueAutoSaveLine(line, archivedBefore);
     trimVisibleLines();
     triggerRef(lines);
@@ -529,6 +580,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     // One bulk push per frame — a per-line push would re-enter the reactive
     // array once per line.
     lines.value.push(...batch.map((prepared) => prepared.line));
+    receivedLineCount.value += batch.length;
     if (sessionAutoSavePath.value !== null) {
       for (const prepared of batch) {
         enqueueAutoSaveLine(prepared.line, prepared.archivedBefore);
@@ -608,9 +660,38 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     return completedLines;
   }
 
+  function refreshPendingPreview(): void {
+    pendingPreview.value = (["tx", "rx"] as const)
+      .flatMap((direction) => {
+        const buffer = pending[direction];
+        if (buffer.totalBytes === 0) return [];
+        const bytes = new Uint8Array(buffer.totalBytes);
+        let offset = 0;
+        for (let i = buffer.headChunkIndex; i < buffer.chunks.length; i += 1) {
+          const chunk = buffer.chunks[i];
+          const start = i === buffer.headChunkIndex ? buffer.headOffset : 0;
+          bytes.set(chunk.subarray(start), offset);
+          offset += chunk.length - start;
+        }
+        return [
+          {
+            id: nextLineId++,
+            direction,
+            tsMs: pendingPreviewTsMs[direction],
+            text: decodeLossy(bytes),
+            rawBytes: bytes,
+          },
+        ];
+      })
+      .sort((a, b) => a.tsMs - b.tsMs);
+  }
+
   function appendChunk(chunk: DebugChunk): void {
+    if (chunk.bytes.length === 0) return;
+    pendingPreviewTsMs[chunk.direction as "tx" | "rx"] = chunk.tsMs;
     const completedLines = prepareLinesFromChunks([chunk]);
     pushPreparedLines(completedLines);
+    refreshPendingPreview();
   }
 
   /**
@@ -625,6 +706,9 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     const p = pending[dir];
     if (p.totalBytes === 0) return;
     const lineBytes = takePendingBytes(p, p.totalBytes);
+    pendingPreview.value = pendingPreview.value.filter(
+      (line) => line.direction !== dir,
+    );
     pushPreparedLines([
       {
         line: {
@@ -728,6 +812,10 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       dropPendingAutoSaveLinesThrough(autoSaveBoundary);
 
       lines.value = [];
+      receivedLineCount.value = 0;
+      archiveLimitReached.value = false;
+      filterReadError.value = null;
+      pendingPreview.value = [];
       // A clear starts a new archive session whose line numbers restart at 1, so
       // every anchor the history window holds points at the wrong lines.
       exitHistoryMode();
@@ -766,6 +854,36 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     beforeClearAutoSave = callback;
   }
 
+  function registerAutoSaveQueueReady(
+    callback:
+      ((stats: { queueCount: number; estimatedChars: number }) => void) | null,
+  ): void {
+    autoSaveQueueReady = callback;
+  }
+
+  function registerAutoSaveOverflowHandler(
+    callback: (() => void) | null,
+  ): void {
+    autoSaveQueueOverflow = callback;
+  }
+
+  function pendingAutoSaveStats(): {
+    queueCount: number;
+    estimatedChars: number;
+  } {
+    return {
+      queueCount: pendingAutoSaveLines.length,
+      estimatedChars: pendingAutoSaveEstimatedChars,
+    };
+  }
+
+  function removePendingAutoSavePrefix(count: number): PendingAutoSaveLine[] {
+    const removed = pendingAutoSaveLines.splice(0, count);
+    for (const entry of removed)
+      pendingAutoSaveEstimatedChars -= entry.estimatedChars;
+    return removed;
+  }
+
   function registerAfterBackendDrainAutoSave(
     callback: ((throughSeq: number) => Promise<void>) | null,
   ): void {
@@ -798,7 +916,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
   }
 
   function commitPendingAutoSaveLines(count: number): void {
-    pendingAutoSaveLines.splice(0, count);
+    removePendingAutoSavePrefix(count);
   }
 
   function autoSaveQueueHighWaterMark(): number {
@@ -807,10 +925,15 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
 
   function dropPendingAutoSaveLinesThrough(throughSeq: number): void {
     let kept = 0;
+    let keptChars = 0;
     for (const entry of pendingAutoSaveLines) {
-      if (entry.seq > throughSeq) pendingAutoSaveLines[kept++] = entry;
+      if (entry.seq > throughSeq) {
+        pendingAutoSaveLines[kept++] = entry;
+        keptChars += entry.estimatedChars;
+      }
     }
     pendingAutoSaveLines.length = kept;
+    pendingAutoSaveEstimatedChars = keptChars;
   }
 
   /**
@@ -841,13 +964,16 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     // Compacted in place: the queue can hold a whole backfill's worth of live
     // output, and a copy would be a second allocation of it.
     let kept = 0;
+    let keptChars = 0;
     for (const entry of pendingAutoSaveLines) {
       if (entry.archivedBefore >= untilLineNo) {
         pendingAutoSaveLines[kept] = entry;
         kept += 1;
+        keptChars += entry.estimatedChars;
       }
     }
     pendingAutoSaveLines.length = kept;
+    pendingAutoSaveEstimatedChars = keptChars;
   }
 
   function drainPendingAutoSaveLines(
@@ -857,10 +983,10 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       return [];
     }
     if (maxChars <= 0) {
-      return pendingAutoSaveLines.splice(0, 1);
+      return removePendingAutoSavePrefix(1);
     }
     if (!Number.isFinite(maxChars)) {
-      return pendingAutoSaveLines.splice(0, pendingAutoSaveLines.length);
+      return removePendingAutoSavePrefix(pendingAutoSaveLines.length);
     }
 
     let count = 0;
@@ -873,7 +999,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       totalChars += next.estimatedChars;
       count += 1;
     }
-    return pendingAutoSaveLines.splice(0, count);
+    return removePendingAutoSavePrefix(count);
   }
 
   // A plain getter, not a computed: on the "All" tab this returns `lines.value`
@@ -888,13 +1014,24 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     // History mode swaps the buffer rather than concatenating: live lines keep
     // flowing into `lines` (and into the auto-save queue) the whole time, they
     // are just not what is on screen.
-    return historyMode.value ? historyLines.value : lines.value;
+    if (historyMode.value) return historyLines.value;
+    if (!pendingPreview.value.length) return lines.value;
+    return [...lines.value, ...pendingPreview.value].slice(
+      -logWindowLines.value,
+    );
   }
 
   function flushQueuedChunks(): void {
     chunkFlushTimer = null;
-    const chunks = queuedChunks.splice(0, queuedChunks.length);
+    const chunks = queuedChunks
+      .splice(0, queuedChunks.length)
+      .filter((chunk) => chunk.bytes.length > 0);
     pushPreparedLines(prepareLinesFromChunks(chunks));
+    if (chunks.length > 0) {
+      for (const chunk of chunks)
+        pendingPreviewTsMs[chunk.direction as "tx" | "rx"] = chunk.tsMs;
+      refreshPendingPreview();
+    }
   }
 
   function queueChunk(chunk: DebugChunk): void {
@@ -934,7 +1071,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       // bottom re-anchors on the tail, which *is* this refresh, so nothing is
       // owed here. The match counts on the chips are updated by the caller and
       // stay live either way.
-      if (activeFilterPinned.value) return;
+      if (activeFilterPinned.value || filterReadError.value) return;
       void loadActiveFilterTail().finally(() => {
         if (activeFilterRefreshPending) {
           scheduleActiveFilterRefresh();
@@ -1072,6 +1209,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     // being capped).
     unsubscribeArchiveCapped = transport.onArchiveCapped(
       ({ limitMib, archivedBefore }) => {
+        archiveLimitReached.value = true;
         pushLine(
           "sys",
           Date.now(),
@@ -1186,36 +1324,87 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     }
   }
 
-  async function send(): Promise<void> {
-    if (!open.value) return;
+  async function send(): Promise<boolean> {
+    if (!open.value || sending.value) return false;
     const raw = sendInput.value;
-    if (!raw) return;
-    let bytes: Uint8Array;
-    if (sendMode.value === "hex") {
-      const r = parseHexInput(raw);
-      bytes = r.bytes;
-      if (r.ignoredCount > 0) {
-        await appendSysLine(
-          t("serialDebug.send.hexParseIgnored", { n: r.ignoredCount }),
-        );
-      }
-      if (bytes.length === 0) return;
-    } else {
-      const withTail = sendAppendCrlf.value ? raw + "\r\n" : raw;
-      bytes = new TextEncoder().encode(withTail);
-    }
+    if (!raw) return false;
+    const mode = sendMode.value;
+    const appendCrlf = sendAppendCrlf.value;
+    const draftRevision = sendDraftRevision;
+    sending.value = true;
+    sendError.value = null;
     try {
-      await transport.send(bytes);
-      const idx = sendHistory.value.indexOf(raw);
-      if (idx >= 0) sendHistory.value.splice(idx, 1);
-      sendHistory.value.unshift(raw);
-      if (sendHistory.value.length > MAX_SEND_HISTORY) {
-        sendHistory.value.length = MAX_SEND_HISTORY;
+      let bytes: Uint8Array;
+      if (mode === "hex") {
+        const r = parseHexInput(raw);
+        bytes = r.bytes;
+        if (r.ignoredCount > 0) {
+          await appendSysLine(
+            t("serialDebug.send.hexParseIgnored", { n: r.ignoredCount }),
+          );
+        }
+        if (bytes.length === 0) {
+          if (sendDraftRevision === draftRevision) {
+            sendError.value = { kind: "invalidHex" };
+          }
+          return false;
+        }
+      } else {
+        const withTail = appendCrlf ? raw + "\r\n" : raw;
+        bytes = new TextEncoder().encode(withTail);
       }
+      await transport.send(bytes);
+      sendHistory.value = recordSendHistory(
+        sendHistory.value,
+        raw,
+        mode,
+        appendCrlf,
+        Date.now(),
+      );
+      if (sendDraftRevision === draftRevision) sendInput.value = "";
+      return true;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      if (sendDraftRevision === draftRevision)
+        sendError.value = { kind: "failed", message: msg };
       await appendSysLine(t("serialDebug.err.sendFailed", { msg }));
+      return false;
+    } finally {
+      sending.value = false;
     }
+  }
+
+  function toggleFavoriteCommand(key: string): boolean {
+    const entry = sendHistory.value.find(
+      (item) => sendHistoryKey(item) === key,
+    );
+    if (!entry) return false;
+    if (
+      !entry.favorite &&
+      sendHistory.value.filter((item) => item.favorite).length >=
+        MAX_FAVORITE_COMMANDS
+    )
+      return false;
+    sendHistory.value = limitSendHistory(
+      sendHistory.value.map((item) =>
+        item === entry ? { ...item, favorite: !item.favorite } : item,
+      ),
+    );
+    return true;
+  }
+
+  function renameHistoryCommand(key: string, name: string): void {
+    sendHistory.value = sendHistory.value.map((item) =>
+      sendHistoryKey(item) === key
+        ? { ...item, name: name.trim().slice(0, 80) }
+        : item,
+    );
+  }
+
+  function deleteHistoryCommand(key: string): void {
+    sendHistory.value = sendHistory.value.filter(
+      (item) => sendHistoryKey(item) !== key,
+    );
   }
 
   // ── chip actions ──────────────────────────────────────────────────────
@@ -1284,11 +1473,15 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     }
   }
 
-  async function setActiveChip(id: string | null): Promise<void> {
+  async function setActiveChip(
+    id: string | null,
+    preservePage = false,
+  ): Promise<void> {
     filterRequestGeneration.value += 1;
     activeChipId.value = id;
     activeFilterLoading.value = false;
-    if (id !== null) {
+    filterReadError.value = null;
+    if (id !== null && (!preservePage || !filterPagesById.value[id])) {
       await loadActiveFilterTail();
     }
   }
@@ -1338,8 +1531,9 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     // This is the one operation that puts the window back on the newest
     // matches, so it is where the pin comes off — every caller (tab switch,
     // chip add/remove, live refresh, scrolled back to the bottom) means it.
-    activeFilterPinned.value = false;
     activeFilterLoading.value = true;
+    filterReadError.value = null;
+    filterRetryKind.value = "tail";
     try {
       const start = Math.max(0, stats.totalMatches - FILTER_PAGE_SIZE);
       const page = await loadFilterPage(id, start, FILTER_PAGE_SIZE);
@@ -1349,7 +1543,14 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       )
         return;
       filterPagesById.value = { ...filterPagesById.value, [id]: page };
+      activeFilterPinned.value = false;
       activeFilterFullyLoaded.value = page.start === 0;
+    } catch (e) {
+      if (
+        generation === filterRequestGeneration.value &&
+        activeChipId.value === id
+      )
+        filterReadError.value = e instanceof Error ? e.message : String(e);
     } finally {
       if (
         generation === filterRequestGeneration.value &&
@@ -1370,6 +1571,8 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     }
     const generation = ++filterRequestGeneration.value;
     activeFilterLoading.value = true;
+    filterReadError.value = null;
+    filterRetryKind.value = "older";
     try {
       const start = Math.max(0, existing.start - FILTER_PAGE_SIZE);
       const page = await loadFilterPage(id, start, existing.start - start);
@@ -1398,6 +1601,13 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
       activeFilterFullyLoaded.value = start === 0;
       activeFilterPinned.value = true;
       return page.items.length;
+    } catch (e) {
+      if (
+        generation === filterRequestGeneration.value &&
+        activeChipId.value === id
+      )
+        filterReadError.value = e instanceof Error ? e.message : String(e);
+      return 0;
     } finally {
       if (
         generation === filterRequestGeneration.value &&
@@ -1605,12 +1815,16 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     logFontSize,
     logWindowLines,
     archiveLimitMib,
+    archiveLimitReached,
+    receivedLineCount,
     showTimestamp,
     showDirBadge,
     filterStatsById,
     filterPagesById,
     archiveSessionRevision,
     activeFilterLoading,
+    filterReadError,
+    filterRetryKind,
     activeFilterFullyLoaded,
     activeFilterPinned,
     historyMode,
@@ -1619,6 +1833,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     historyEndLineNo,
     historyTotalLines,
     historyLoading,
+    historyError,
     historyAtSessionStart,
     historyAtArchiveEnd,
     historyEntryOffsetLines,
@@ -1626,6 +1841,11 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     sendAppendCrlf,
     sendInput,
     sendHistory,
+    toggleFavoriteCommand,
+    renameHistoryCommand,
+    deleteHistoryCommand,
+    sending,
+    sendError,
     hexPopup,
     watchChips,
     activeChipId,
@@ -1646,10 +1866,13 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     appendChunk,
     drainPendingAutoSaveLines,
     peekPendingAutoSaveLines,
+    pendingAutoSaveStats,
     commitPendingAutoSaveLines,
     autoSaveQueueHighWaterMark,
     registerBeforeClearAutoSave,
     registerAfterBackendDrainAutoSave,
+    registerAutoSaveQueueReady,
+    registerAutoSaveOverflowHandler,
     settleAutoSaveMarkers,
     dropBackfilledAutoSaveLines,
     showHexPopup,
@@ -1664,6 +1887,7 @@ export const useSerialDebugStore = defineStore("serial-debug", () => {
     loadOlderHistory,
     loadNewerHistory,
     jumpToSessionStart,
+    jumpToLine,
     exitHistoryMode,
     increaseFontSize,
     decreaseFontSize,

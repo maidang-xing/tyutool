@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import {
+  ref,
+  computed,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  useId,
+} from "vue";
+
+import { useFloatingPanel } from "@/composables/useFloatingPanel";
 
 /** Fixed-position hint near hovered option (avoids list overflow + paint-order clipping). */
 type FloatingOptionTip = { text: string; top: number; left: number };
@@ -19,22 +29,26 @@ const props = withDefaults(
     disabled?: boolean;
     placeholder?: string;
     id?: string;
+    ariaLabel?: string;
+    ariaLabelledby?: string;
+    ariaDescribedby?: string;
   }>(),
   {
     disabled: false,
-    placeholder: '—',
-  }
+    placeholder: "—",
+  },
 );
 
 const emit = defineEmits<{
-  (e: 'update:modelValue', value: string): void;
-  (e: 'open'): void;
+  (e: "update:modelValue", value: string): void;
+  (e: "open"): void;
 }>();
 
 const open = ref(false);
 const triggerRef = ref<HTMLButtonElement | null>(null);
 const listRef = ref<HTMLUListElement | null>(null);
 const activeIndex = ref(-1);
+const listId = `ty-select-${useId()}`;
 
 const floatingOptionTip = ref<FloatingOptionTip | null>(null);
 let floatingTipHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -54,9 +68,8 @@ function scheduleHideFloatingTip() {
   }, 120);
 }
 
-function showFloatingOptionTip(e: MouseEvent, text: string) {
+function showFloatingOptionTip(el: HTMLElement | null, text: string) {
   clearFloatingTipHideTimer();
-  const el = e.currentTarget as HTMLElement | null;
   if (!el) {
     return;
   }
@@ -67,7 +80,10 @@ function showFloatingOptionTip(e: MouseEvent, text: string) {
   const maxTipWidth = Math.min(18 * 16, vw - margin * 2);
   // Place beside the row, vertically centered with the hovered option.
   const top = Math.max(margin, Math.min(r.top + r.height / 2, vh - margin));
-  const left = Math.max(margin, Math.min(r.right + margin, vw - margin - maxTipWidth));
+  const left = Math.max(
+    margin,
+    Math.min(r.right + margin, vw - margin - maxTipWidth),
+  );
   floatingOptionTip.value = {
     text,
     left,
@@ -81,7 +97,7 @@ function onOptionLiMouseEnter(e: MouseEvent, opt: TySelectOption, idx: number) {
   }
   activeIndex.value = idx;
   if (opt.optionTooltip) {
-    showFloatingOptionTip(e, opt.optionTooltip);
+    showFloatingOptionTip(e.currentTarget as HTMLElement, opt.optionTooltip);
   } else {
     floatingOptionTip.value = null;
   }
@@ -104,36 +120,30 @@ function onListScroll() {
   floatingOptionTip.value = null;
 }
 
-// 下拉列表的定位（fixed，避免影响父布局）
-const listStyle = ref({ top: '0px', left: '0px', minWidth: '0px' });
-
-function updateListPosition() {
-  const rect = triggerRef.value?.getBoundingClientRect();
-  if (!rect) return;
-  listStyle.value = {
-    top: `${rect.bottom + 4}px`,
-    left: `${rect.left}px`,
-    minWidth: `${rect.width}px`,
-  };
-}
+const { style: listStyle } = useFloatingPanel(
+  listRef,
+  () => open.value,
+  () => triggerRef.value?.getBoundingClientRect() ?? null,
+);
+let typeahead = "";
+let typeaheadTime = 0;
 
 const selectedLabel = computed(() => {
-  const opt = props.options.find(o => o.value === props.modelValue);
-  return opt ? opt.label : (props.placeholder ?? '—');
+  const opt = props.options.find((o) => o.value === props.modelValue);
+  return opt ? opt.label : (props.placeholder ?? "—");
 });
 
 function toggle() {
   if (props.disabled) return;
   if (!open.value) {
-    updateListPosition();
-    emit('open');
+    emit("open");
   }
   open.value = !open.value;
 }
 
 function select(opt: TySelectOption) {
-  if (opt.disabled) return;
-  emit('update:modelValue', opt.value);
+  if (props.disabled || opt.disabled) return;
+  emit("update:modelValue", opt.value);
   open.value = false;
   clearFloatingTipHideTimer();
   floatingOptionTip.value = null;
@@ -148,103 +158,192 @@ function close() {
 
 // 点击外部关闭
 function onClickOutside(e: MouseEvent) {
-  const root = triggerRef.value?.closest('.ty-select-root');
+  const root = triggerRef.value?.closest(".ty-select-root");
   const list = listRef.value;
-  if (root && !root.contains(e.target as Node) && list && !list.contains(e.target as Node)) {
+  if (
+    root &&
+    !root.contains(e.target as Node) &&
+    list &&
+    !list.contains(e.target as Node)
+  ) {
     close();
   }
 }
 
 // 键盘操作
 function onKeydown(e: KeyboardEvent) {
+  if (props.disabled || e.isComposing || e.keyCode === 229) return;
   if (!open.value) {
-    if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
+    if (
+      e.key === "Enter" ||
+      e.key === " " ||
+      e.key === "ArrowDown" ||
+      e.key === "ArrowUp"
+    ) {
       e.preventDefault();
-      updateListPosition();
-      open.value = true;
-      activeIndex.value = props.options.findIndex(o => o.value === props.modelValue);
-      if (activeIndex.value < 0) activeIndex.value = 0;
+      toggle();
     }
     return;
   }
 
-  if (e.key === 'Escape') {
+  if (e.key === "Escape") {
     e.preventDefault();
     close();
     triggerRef.value?.focus();
-  } else if (e.key === 'ArrowDown') {
+  } else if (e.key === "ArrowDown") {
     e.preventDefault();
     let next = activeIndex.value + 1;
     while (next < props.options.length && props.options[next].disabled) next++;
     if (next < props.options.length) activeIndex.value = next;
-  } else if (e.key === 'ArrowUp') {
+  } else if (e.key === "ArrowUp") {
     e.preventDefault();
     let prev = activeIndex.value - 1;
     while (prev >= 0 && props.options[prev].disabled) prev--;
     if (prev >= 0) activeIndex.value = prev;
-  } else if (e.key === 'Enter' || e.key === ' ') {
+  } else if (e.key === "Enter" || e.key === " ") {
     e.preventDefault();
     if (activeIndex.value >= 0 && activeIndex.value < props.options.length) {
       select(props.options[activeIndex.value]);
     }
-  } else if (e.key === 'Tab') {
+  } else if (e.key === "Home" || e.key === "End") {
+    e.preventDefault();
+    const indices = props.options.flatMap((o, i) => (o.disabled ? [] : [i]));
+    activeIndex.value =
+      (e.key === "Home" ? indices[0] : indices[indices.length - 1]) ?? -1;
+  } else if (e.key === "Tab") {
     close();
+  } else if (
+    e.key.length === 1 &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    !e.isComposing
+  ) {
+    e.preventDefault();
+    const now = Date.now();
+    typeahead = now - typeaheadTime > 700 ? e.key : typeahead + e.key;
+    typeaheadTime = now;
+    const query = [...typeahead].every((c) => c === typeahead[0])
+      ? typeahead[0]
+      : typeahead;
+    const options = props.options;
+    for (let offset = 1; offset <= options.length; offset++) {
+      const idx = (activeIndex.value + offset) % options.length;
+      if (
+        !options[idx].disabled &&
+        options[idx].label
+          .toLocaleLowerCase()
+          .startsWith(query.toLocaleLowerCase())
+      ) {
+        activeIndex.value = idx;
+        break;
+      }
+    }
   }
 }
 
+watch(
+  () => props.disabled,
+  (disabled) => {
+    if (disabled) close();
+  },
+);
+watch(
+  () =>
+    props.options.map((option) => [option.value, !!option.disabled] as const),
+  (options, previous) => {
+    if (!open.value) return;
+    const value = previous[activeIndex.value]?.[0];
+    const index = options.findIndex(
+      ([key, disabled]) => key === value && !disabled,
+    );
+    const selected = options.findIndex(
+      ([key, disabled]) => key === props.modelValue && !disabled,
+    );
+    activeIndex.value =
+      index >= 0
+        ? index
+        : selected >= 0
+          ? selected
+          : options.findIndex(([, disabled]) => !disabled);
+    clearFloatingTipHideTimer();
+    floatingOptionTip.value = null;
+  },
+);
+
 // 打开时滚动选中项到可见区域
-watch(open, async val => {
+watch(open, async (val) => {
   if (!val) {
     clearFloatingTipHideTimer();
     floatingOptionTip.value = null;
   }
   if (val) {
-    activeIndex.value = props.options.findIndex(o => o.value === props.modelValue);
-    if (activeIndex.value < 0) activeIndex.value = 0;
+    typeahead = "";
+    activeIndex.value = props.options.findIndex(
+      (o) => o.value === props.modelValue,
+    );
+    if (activeIndex.value < 0 || props.options[activeIndex.value].disabled)
+      activeIndex.value = props.options.findIndex((o) => !o.disabled);
     await nextTick();
-    const li = listRef.value?.querySelector<HTMLElement>('[aria-selected="true"]');
-    li?.scrollIntoView({ block: 'nearest' });
+    const li = listRef.value?.querySelector<HTMLElement>(
+      '[aria-selected="true"]',
+    );
+    li?.scrollIntoView({ block: "nearest" });
   }
 });
 
-watch(activeIndex, async () => {
+watch([activeIndex, open], async () => {
   await nextTick();
-  const li = listRef.value?.querySelectorAll<HTMLElement>('[role="option"]')[activeIndex.value];
-  li?.scrollIntoView({ block: 'nearest' });
+  const li =
+    listRef.value?.querySelectorAll<HTMLElement>('[role="option"]')[
+      activeIndex.value
+    ];
+  li?.scrollIntoView({ block: "nearest" });
+  const tip = props.options[activeIndex.value]?.optionTooltip;
+  if (open.value && tip && li) showFloatingOptionTip(li, tip);
+  else floatingOptionTip.value = null;
 });
-
-// 滚动/resize 时更新位置（并关闭悬浮提示，避免坐标错位）
-function onScrollOrResize() {
-  clearFloatingTipHideTimer();
-  floatingOptionTip.value = null;
-  if (open.value) updateListPosition();
-}
 
 onMounted(() => {
-  document.addEventListener('mousedown', onClickOutside);
-  window.addEventListener('scroll', onScrollOrResize, true);
-  window.addEventListener('resize', onScrollOrResize);
+  document.addEventListener("mousedown", onClickOutside);
 });
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onClickOutside);
-  window.removeEventListener('scroll', onScrollOrResize, true);
-  window.removeEventListener('resize', onScrollOrResize);
+  document.removeEventListener("mousedown", onClickOutside);
   clearFloatingTipHideTimer();
 });
 </script>
 
 <template>
-  <div class="ty-select-root" :class="{ 'ty-select-open': open, 'ty-select-disabled': disabled }">
+  <div
+    class="ty-select-root"
+    :class="{ 'ty-select-open': open, 'ty-select-disabled': disabled }"
+  >
     <button
       :id="id"
       ref="triggerRef"
       type="button"
+      role="combobox"
       class="ty-select-trigger"
       :disabled="disabled"
       :aria-haspopup="'listbox'"
       :aria-expanded="open"
+      :aria-controls="open ? listId : undefined"
+      :aria-activedescendant="
+        open && activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined
+      "
+      :aria-label="ariaLabel"
+      :aria-labelledby="ariaLabelledby"
+      :aria-describedby="
+        [
+          ariaDescribedby,
+          open && floatingOptionTip ? `${listId}-tip` : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined
+      "
       @click="toggle"
       @keydown="onKeydown"
+      @blur="close"
     >
       <span class="ty-select-value">{{ selectedLabel }}</span>
       <span class="ty-select-arrow" aria-hidden="true">
@@ -266,6 +365,9 @@ onBeforeUnmount(() => {
           v-if="open"
           ref="listRef"
           role="listbox"
+          :id="listId"
+          :aria-label="ariaLabel"
+          :aria-labelledby="ariaLabelledby || id"
           class="ty-select-list"
           :style="listStyle"
           @keydown="onKeydown"
@@ -274,6 +376,7 @@ onBeforeUnmount(() => {
           <li
             v-for="(opt, idx) in options"
             :key="opt.value"
+            :id="`${listId}-${idx}`"
             role="option"
             class="ty-select-option"
             :class="{
@@ -283,7 +386,7 @@ onBeforeUnmount(() => {
             }"
             :aria-selected="opt.value === modelValue"
             :aria-disabled="opt.disabled"
-            :title="opt.optionTooltip || undefined"
+            :title="opt.optionTooltip || opt.label"
             @mouseenter="onOptionLiMouseEnter($event, opt, idx)"
             @mouseleave="onOptionLiMouseLeave"
             @mousedown.prevent="select(opt)"
@@ -299,6 +402,7 @@ onBeforeUnmount(() => {
         v-if="floatingOptionTip"
         class="ty-select-floating-tip"
         role="tooltip"
+        :id="`${listId}-tip`"
         :style="{
           top: `${floatingOptionTip.top}px`,
           left: `${floatingOptionTip.left}px`,
@@ -327,9 +431,9 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 2.125rem;
   padding: 0 0.625rem;
-  border-radius: 0.5rem;
-  border: 1px solid color-mix(in srgb, var(--ty-primary) 25%, var(--ty-border));
-  background-color: var(--ty-surface-muted);
+  border-radius: var(--ty-control-radius);
+  border: 1px solid var(--ty-border-strong);
+  background-color: var(--ty-field);
   color: var(--ty-text);
   font-size: 0.8125rem;
   font-weight: 500;
@@ -422,7 +526,11 @@ onBeforeUnmount(() => {
 }
 
 .ty-select-option--active {
-  background-color: color-mix(in srgb, var(--ty-primary) 10%, var(--ty-surface-muted));
+  background-color: color-mix(
+    in srgb,
+    var(--ty-primary) 10%,
+    var(--ty-surface-muted)
+  );
 }
 
 .ty-select-option--selected {
@@ -431,7 +539,11 @@ onBeforeUnmount(() => {
 }
 
 .ty-select-option--selected.ty-select-option--active {
-  background-color: color-mix(in srgb, var(--ty-primary) 12%, var(--ty-surface-muted));
+  background-color: color-mix(
+    in srgb,
+    var(--ty-primary) 12%,
+    var(--ty-surface-muted)
+  );
 }
 
 .ty-select-option--disabled {

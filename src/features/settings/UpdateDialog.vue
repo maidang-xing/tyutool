@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, onBeforeUnmount, nextTick } from "vue";
+import { useModalFocus } from "@/composables/useModalFocus";
+import { rLog } from "@/utils/log";
 import { useI18n } from "vue-i18n";
 import { APP_VERSION } from "@/config/app";
 import { isTauriRuntime } from "@/runtime";
@@ -19,9 +21,13 @@ import {
 } from "./update-dialog-state";
 import { renderMarkdown } from "./render-markdown";
 import { splitNotes, type SplitLocale } from "./split-notes";
+import { getUpdatePlatformKey, manualUpdateUrl } from "./update-platform";
+import TySelect from "@/components/TySelect.vue";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
+const dialogRef = ref<HTMLElement | null>(null);
+useModalFocus(dialogRef, () => props.open, handleClose);
 
 const { t, locale } = useI18n();
 
@@ -54,10 +60,42 @@ const totalBytes = ref(0);
 const downloadingSource = ref("");
 const downloadingVersion = ref("");
 const installing = ref(false);
+const operationError = ref("");
+let checkGeneration = 0;
+const sourceChecks = UPDATE_SOURCES.map(() => 0);
+onBeforeUnmount(() => {
+  checkGeneration++;
+});
 
 const manualUpdateOnly = ref(false);
 const debRpmInstall = ref(false);
 const installTypeReady = ref(false);
+const nativePlatform = ref("");
+const selectedPlatform = ref("");
+const platformOptions = computed(() => {
+  const known = [
+    "windows-x86_64",
+    "linux-x86_64",
+    "linux-aarch64",
+    "darwin-x86_64",
+    "darwin-aarch64",
+  ] as const;
+  return known
+    .filter((key) => !!primaryAvailableSource.value?.manifest?.portable?.[key])
+    .map((key) => ({
+      value: key,
+      label: t(`settings.update.platforms.${key}`),
+    }));
+});
+const needsPlatformChoice = computed(
+  () =>
+    manualUpdateOnly.value &&
+    !debRpmInstall.value &&
+    platformOptions.value.length > 0 &&
+    !platformOptions.value.some(
+      (option) => option.value === nativePlatform.value,
+    ),
+);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -66,6 +104,7 @@ function formatBytes(bytes: number): string {
 }
 
 function resetState(): void {
+  operationError.value = "";
   sourceStates.value = UPDATE_SOURCES.map((source) =>
     makeSourceState(source, "checking"),
   );
@@ -80,15 +119,25 @@ function resetState(): void {
   installTypeReady.value = false;
   manualUpdateOnly.value = false;
   debRpmInstall.value = false;
+  nativePlatform.value = "";
+  selectedPlatform.value = "";
 }
 
 async function checkSource(
   source: (typeof UPDATE_SOURCES)[number],
   idx: number,
+  generation: number,
 ): Promise<void> {
+  const request = ++sourceChecks[idx];
   const start = Date.now();
   try {
     const manifest = await fetchLatestJson(source.url);
+    if (
+      generation !== checkGeneration ||
+      request !== sourceChecks[idx] ||
+      !props.open
+    )
+      return;
     const elapsed = parseFloat(((Date.now() - start) / 1000).toFixed(1));
     const newer = isNewerVersion(manifest.version, APP_VERSION);
     sourceStates.value[idx] = {
@@ -101,6 +150,12 @@ async function checkSource(
       error: "",
     };
   } catch (error: unknown) {
+    if (
+      generation !== checkGeneration ||
+      request !== sourceChecks[idx] ||
+      !props.open
+    )
+      return;
     const elapsed = parseFloat(((Date.now() - start) / 1000).toFixed(1));
     sourceStates.value[idx] = {
       id: source.id,
@@ -114,10 +169,43 @@ async function checkSource(
   }
 }
 
-async function runChecks(): Promise<void> {
+async function runChecks(generation = checkGeneration): Promise<void> {
   await Promise.all(
-    UPDATE_SOURCES.map((source, idx) => checkSource(source, idx)),
+    UPDATE_SOURCES.map((source, idx) => checkSource(source, idx, generation)),
   );
+}
+
+const canRecheck = computed(
+  () => !downloading.value && !installing.value && !downloadReady.value,
+);
+const checking = computed(() =>
+  sourceStates.value.some((source) => source.status === "checking"),
+);
+
+function recheckAll(): void {
+  if (!canRecheck.value || checking.value) return;
+  operationError.value = "";
+  sourceStates.value = UPDATE_SOURCES.map((source) =>
+    makeSourceState(source, "checking"),
+  );
+  void runChecks();
+}
+
+async function retrySource(id: SourceState["id"]): Promise<void> {
+  const idx = UPDATE_SOURCES.findIndex((source) => source.id === id);
+  if (!canRecheck.value || sourceStates.value[idx].status !== "failed") return;
+  const card = dialogRef.value?.querySelector<HTMLElement>(
+    `[data-source-id="${id}"]`,
+  );
+  const restoreFocus = card?.contains(document.activeElement);
+  const generation = checkGeneration;
+  sourceStates.value[idx] = makeSourceState(UPDATE_SOURCES[idx], "checking");
+  await checkSource(UPDATE_SOURCES[idx], idx, generation);
+  if (generation === checkGeneration && props.open && restoreFocus) {
+    await nextTick();
+    const active = document.activeElement;
+    if (active === document.body || !active?.isConnected) card?.focus();
+  }
 }
 
 const summaryState = computed(() =>
@@ -316,21 +404,31 @@ function sourceStatusCopy(source: SourceState): string {
 watch(
   () => props.open,
   (open, previousOpen) => {
+    const generation = ++checkGeneration;
     if (open && !previousOpen) {
       resetState();
       void getManualUpdateFlags().then(({ manualOnly, debRpm }) => {
+        if (generation !== checkGeneration || !props.open) return;
         manualUpdateOnly.value = manualOnly;
         debRpmInstall.value = debRpm;
         installTypeReady.value = true;
       });
-      void runChecks();
+      void runChecks(generation);
+      void getUpdatePlatformKey().then((key) => {
+        if (generation !== checkGeneration || !props.open) return;
+        nativePlatform.value = key;
+        if (!selectedPlatform.value) selectedPlatform.value = key;
+      });
     }
   },
+  { immediate: true },
 );
 
 async function startDownload(sourceState: SourceState): Promise<void> {
   if (!isTauriRuntime()) return;
   if (!inAppUpdateSupported.value) return;
+  if (downloading.value || installing.value) return;
+  operationError.value = "";
 
   downloading.value = true;
   downloadReady.value = false;
@@ -340,23 +438,29 @@ async function startDownload(sourceState: SourceState): Promise<void> {
   downloadingSource.value = t(sourceState.labelKey);
   downloadingVersion.value = sourceState.version;
 
-  const { info, error: logError } = await import("@tauri-apps/plugin-log");
-
   try {
-    await info(
+    rLog.info(
       `[Update] startDownload: source=${sourceState.id}, version=${sourceState.version}`,
     );
     const update = await updateCheck(sourceState.id);
-    await info(
+    rLog.info(
       `[Update] update_check returned: available=${update.available}, version=${update.version}, currentVersion=${update.currentVersion}`,
     );
     if (update.available) {
-      await info(
+      rLog.info(
         `[Update] update details: date=${update.date}, body=${update.body?.substring(0, 200)}`,
       );
     } else {
-      await info("[Update] no update available from update_check");
+      rLog.info("[Update] no update available from update_check");
       downloading.value = false;
+      sourceStates.value[
+        sourceStates.value.findIndex((source) => source.id === sourceState.id)
+      ] = {
+        ...sourceState,
+        status: "upToDate",
+        version: update.version,
+        manifest: null,
+      };
       return;
     }
 
@@ -379,23 +483,28 @@ async function startDownload(sourceState: SourceState): Promise<void> {
     downloadReady.value = true;
     downloadPercent.value = 100;
   } catch (error: unknown) {
+    operationError.value = t("settings.update.operationFailed", {
+      msg: error instanceof Error ? error.message : String(error),
+    });
     const errMsg =
       error instanceof Error
         ? `${error.message}\n${error.stack}`
         : String(error);
-    await logError(`[Update] startDownload failed: ${errMsg}`);
+    rLog.error(`[Update] startDownload failed: ${errMsg}`);
     console.error("[Update] startDownload failed:", error);
+  } finally {
     downloading.value = false;
   }
 }
 
 async function restartNow(): Promise<void> {
   if (!isTauriRuntime()) return;
+  if (installing.value) return;
+  operationError.value = "";
   installing.value = true;
-  const { info, error: logError } = await import("@tauri-apps/plugin-log");
 
   try {
-    await info("[Update] restartNow: starting install...");
+    rLog.info("[Update] restartNow: starting install...");
     if (downloadReady.value) {
       await updateInstall();
       downloadReady.value = false;
@@ -403,12 +512,16 @@ async function restartNow(): Promise<void> {
     const { relaunch } = await import("@tauri-apps/plugin-process");
     await relaunch();
   } catch (error: unknown) {
+    operationError.value = t("settings.update.installFailed", {
+      msg: error instanceof Error ? error.message : String(error),
+    });
     const errMsg =
       error instanceof Error
         ? `${error.message}\n${error.stack}`
         : String(error);
-    await logError(`[Update] restartNow failed: ${errMsg}`);
+    rLog.error(`[Update] restartNow failed: ${errMsg}`);
     console.error("[Update] restartNow failed:", error);
+  } finally {
     installing.value = false;
   }
 }
@@ -419,41 +532,18 @@ function handleClose(): void {
   }
 }
 
-function getPortablePlatformKey(): string {
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("win")) return "windows-x86_64";
-  if (ua.includes("mac")) {
-    const isArm =
-      navigator.userAgent.includes("ARM") ||
-      (navigator as { userAgentData?: { platform?: string } }).userAgentData
-        ?.platform === "macOS";
-    return isArm ? "darwin-aarch64" : "darwin-x86_64";
-  }
-  return "linux-x86_64";
-}
-
 async function openManualReleaseDownload(
   sourceState: SourceState,
 ): Promise<void> {
   if (!isTauriRuntime()) return;
 
-  let url: string;
-  if (debRpmInstall.value) {
-    const releasePageUrl = UPDATE_SOURCES.find(
-      (source) => source.id === sourceState.id,
-    )?.releasePageUrl;
-    url = releasePageUrl || "https://github.com/tuya/tyutool/releases/latest";
-  } else {
-    const platformKey = getPortablePlatformKey();
-    const portableUrl = sourceState.manifest?.portable?.[platformKey]?.url;
-    const releasePageUrl = UPDATE_SOURCES.find(
-      (source) => source.id === sourceState.id,
-    )?.releasePageUrl;
-    url =
-      portableUrl ||
-      releasePageUrl ||
-      "https://github.com/tuya/tyutool/releases/latest";
-  }
+  const source = UPDATE_SOURCES.find((source) => source.id === sourceState.id)!;
+  const url = manualUpdateUrl(
+    sourceState.manifest,
+    source,
+    selectedPlatform.value,
+    debRpmInstall.value,
+  );
 
   try {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
@@ -472,9 +562,10 @@ async function openManualReleaseDownload(
         class="ty-dialog-backdrop"
         role="presentation"
         @click.self="handleClose"
-        @keydown.esc.window="handleClose"
       >
         <div
+          ref="dialogRef"
+          tabindex="-1"
           class="ty-dialog-container"
           role="dialog"
           aria-modal="true"
@@ -507,6 +598,13 @@ async function openManualReleaseDownload(
           </div>
 
           <div class="ud-layout">
+            <p
+              v-if="operationError"
+              role="alert"
+              class="rounded-lg border border-[var(--ty-danger)] p-3 text-sm text-[var(--ty-danger)]"
+            >
+              {{ operationError }}
+            </p>
             <section
               class="ud-overview-card"
               :class="`ud-overview-card--${summaryState.kind}`"
@@ -637,14 +735,40 @@ async function openManualReleaseDownload(
                 </p>
               </div>
 
+              <div v-if="needsPlatformChoice" class="ud-platform-choice">
+                <p id="update-platform-hint">
+                  {{ t("settings.update.platformHint") }}
+                </p>
+                <label for="update-platform">{{
+                  t("settings.update.platformLabel")
+                }}</label>
+                <TySelect
+                  id="update-platform"
+                  v-model="selectedPlatform"
+                  :options="platformOptions"
+                  :placeholder="t('settings.update.choosePlatform')"
+                  aria-describedby="update-platform-hint"
+                />
+              </div>
+
               <div
                 v-if="
                   showInAppUpdateAction ||
                   showManualUpdateAction ||
-                  showRestartActions
+                  showRestartActions ||
+                  canRecheck
                 "
                 class="ud-overview-actions"
               >
+                <button
+                  v-if="canRecheck"
+                  type="button"
+                  class="ud-btn-secondary"
+                  :disabled="checking"
+                  @click="recheckAll"
+                >
+                  {{ t("settings.update.checkAgain") }}
+                </button>
                 <button
                   v-if="showInAppUpdateAction && primaryAvailableSource"
                   type="button"
@@ -660,7 +784,13 @@ async function openManualReleaseDownload(
                   class="ud-btn-primary"
                   @click="openManualReleaseDownload(primaryAvailableSource)"
                 >
-                  {{ t("settings.update.portableDownload") }}
+                  {{
+                    primaryAvailableSource.manifest?.portable?.[
+                      selectedPlatform
+                    ]?.url && !debRpmInstall
+                      ? t("settings.update.downloadPackage")
+                      : t("settings.update.openReleasePage")
+                  }}
                 </button>
 
                 <template v-if="showRestartActions">
@@ -742,6 +872,8 @@ async function openManualReleaseDownload(
                 <article
                   v-for="source in sourceStates"
                   :key="source.id"
+                  :data-source-id="source.id"
+                  tabindex="-1"
                   class="ud-source-card"
                   :class="`ud-source-card--${source.status}`"
                 >
@@ -808,6 +940,22 @@ async function openManualReleaseDownload(
                   </p>
 
                   <button
+                    v-if="
+                      source.status === 'failed' || source.status === 'checking'
+                    "
+                    type="button"
+                    class="ud-source-action ud-btn-secondary"
+                    :disabled="source.status === 'checking' || !canRecheck"
+                    @click="retrySource(source.id)"
+                  >
+                    {{
+                      source.status === "checking"
+                        ? t("settings.update.checking")
+                        : t("settings.update.retry")
+                    }}
+                  </button>
+
+                  <button
                     v-if="sourceActionKind(source) !== 'none'"
                     type="button"
                     class="ud-source-action"
@@ -832,6 +980,13 @@ async function openManualReleaseDownload(
 </template>
 
 <style scoped>
+.ud-platform-choice {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 1rem;
+  font-size: 0.8125rem;
+  color: var(--ty-text-muted);
+}
 .ty-dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -839,9 +994,7 @@ async function openManualReleaseDownload(
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: var(--ty-scrim);
   padding: 1.25rem;
 }
 
@@ -851,25 +1004,11 @@ async function openManualReleaseDownload(
   max-height: min(90vh, 54rem);
   width: min(100%, 43rem);
   flex-direction: column;
-  border-radius: 1.125rem;
+  border-radius: var(--ty-radius);
   border: 1px solid var(--ty-border);
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ty-surface) 94%, white 6%) 0%,
-    var(--ty-surface) 100%
-  );
-  box-shadow:
-    0 24px 60px rgba(15, 23, 42, 0.2),
-    0 8px 24px rgba(15, 23, 42, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: var(--ty-surface);
+  box-shadow: var(--ty-overlay-shadow);
   overflow: hidden;
-}
-
-.dark .ty-dialog-container {
-  box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.58),
-    0 8px 24px rgba(0, 0, 0, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .ty-dialog-accent-bar {
@@ -878,11 +1017,7 @@ async function openManualReleaseDownload(
 }
 
 .ty-dialog-accent-info {
-  background: linear-gradient(
-    90deg,
-    var(--ty-primary),
-    color-mix(in srgb, var(--ty-primary) 60%, transparent)
-  );
+  background: var(--ty-primary);
 }
 
 .ty-dialog-header {
@@ -956,13 +1091,7 @@ async function openManualReleaseDownload(
 .ud-details-section {
   border-radius: 1rem;
   border: 1px solid var(--ty-border);
-  background-color: color-mix(in srgb, var(--ty-surface-muted) 82%, white 18%);
-}
-
-.dark .ud-overview-card,
-.dark .ud-notes-card,
-.dark .ud-details-section {
-  background-color: color-mix(in srgb, var(--ty-surface-muted) 92%, black 8%);
+  background-color: var(--ty-field);
 }
 
 .ud-overview-card {
@@ -974,11 +1103,7 @@ async function openManualReleaseDownload(
 
 .ud-overview-card--available {
   border-color: color-mix(in srgb, var(--ty-primary) 34%, var(--ty-border));
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--ty-primary) 9%, var(--ty-surface-muted)) 0%,
-    color-mix(in srgb, var(--ty-surface) 92%, white 8%) 100%
-  );
+  background: var(--ty-field);
 }
 
 .ud-overview-card--upToDate,
@@ -996,11 +1121,7 @@ async function openManualReleaseDownload(
 
 .ud-overview-card--installing {
   border-color: color-mix(in srgb, var(--ty-primary) 34%, var(--ty-border));
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--ty-primary) 12%, var(--ty-surface-muted)) 0%,
-    color-mix(in srgb, var(--ty-primary-hover) 16%, var(--ty-surface)) 100%
-  );
+  background: var(--ty-primary-soft);
 }
 
 .ud-overview-top {
@@ -1051,8 +1172,8 @@ async function openManualReleaseDownload(
 }
 
 .ud-overview-icon--installing {
-  color: #fff;
-  background-color: color-mix(in srgb, var(--ty-primary) 50%, transparent);
+  color: var(--ty-primary);
+  background-color: color-mix(in srgb, var(--ty-primary) 10%, transparent);
   border-color: color-mix(in srgb, var(--ty-primary) 34%, transparent);
 }
 
@@ -1144,18 +1265,14 @@ async function openManualReleaseDownload(
   height: 0.5rem;
   overflow: hidden;
   border-radius: 9999px;
-  background-color: color-mix(in srgb, var(--ty-border) 88%, white 12%);
+  background-color: var(--ty-border);
 }
 
 .ud-progress-bar {
   height: 100%;
   border-radius: 9999px;
-  background: linear-gradient(
-    90deg,
-    var(--ty-primary),
-    var(--ty-primary-hover)
-  );
-  transition: width 0.3s ease;
+  background: var(--ty-primary);
+  transition: width 120ms ease;
 }
 
 .ud-progress-copy {
@@ -1200,26 +1317,19 @@ async function openManualReleaseDownload(
 .ud-btn-secondary,
 .ud-btn-primary {
   display: inline-flex;
-  min-height: 2.5rem;
+  min-height: 2.125rem;
   align-items: center;
   justify-content: center;
   gap: 0.45rem;
   flex: 1;
-  border-radius: 0.75rem;
-  padding: 0.55rem 0.95rem;
-  font-size: 0.86rem;
-  font-weight: 700;
+  border-radius: var(--ty-control-radius);
+  padding: 0.375rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
   cursor: pointer;
   transition:
-    background-color 0.18s ease,
-    border-color 0.18s ease,
-    filter 0.18s ease,
-    transform 0.12s ease;
-}
-
-.ud-btn-secondary:active,
-.ud-btn-primary:active {
-  transform: scale(0.98);
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 
 .ud-btn-secondary {
@@ -1234,20 +1344,13 @@ async function openManualReleaseDownload(
 }
 
 .ud-btn-primary {
-  border: none;
-  color: #fff;
-  background: linear-gradient(
-    135deg,
-    var(--ty-primary) 0%,
-    var(--ty-primary-hover) 100%
-  );
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.12),
-    0 6px 18px color-mix(in srgb, var(--ty-primary) 28%, transparent);
+  border: 1px solid var(--ty-primary);
+  color: var(--ty-on-primary);
+  background: var(--ty-primary);
 }
 
 .ud-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--ty-primary-hover);
 }
 
 .ud-btn-secondary:disabled,
@@ -1525,7 +1628,7 @@ async function openManualReleaseDownload(
 }
 
 .ud-spinner--light {
-  border-top-color: #fff;
+  border-top-color: currentColor;
 }
 
 .ud-spinner--sm {

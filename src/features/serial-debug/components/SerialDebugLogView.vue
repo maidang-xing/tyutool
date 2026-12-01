@@ -7,11 +7,18 @@ import {
   onUnmounted,
   reactive,
   ref,
+  shallowRef,
   watch,
   watchEffect,
 } from "vue";
+import { useFloatingPanel } from "@/composables/useFloatingPanel";
+import { useCopyFeedback } from "@/composables/useCopyFeedback";
 import { useI18n } from "vue-i18n";
-import { faCircleNotch, faFloppyDisk } from "@fortawesome/free-solid-svg-icons";
+import {
+  faArrowUp,
+  faCircleNotch,
+  faFloppyDisk,
+} from "@fortawesome/free-solid-svg-icons";
 import { useSerialDebugStore } from "@/stores/serial-debug";
 import { serialDebugTransport } from "@/features/serial-debug/transport";
 import { isTauriRuntime } from "@/runtime";
@@ -52,6 +59,8 @@ const { t } = useI18n();
 const lineRenderer = new SerialDebugLogLineRenderer();
 const hexViewRenderer = new SerialDebugHexViewRenderer();
 const exportNotice = ref("");
+const exporting = ref(false);
+const exportFailed = ref(false);
 
 const activeChip = computed(() =>
   s.activeChipId
@@ -63,7 +72,20 @@ const activeChip = computed(() =>
 // array identity stays the same across appends, and a computed that returns an
 // identity-stable value never notifies its subscribers. Calling through makes
 // every computed/watcher below depend on the store refs directly.
-const displayLines = (): DebugLogLine[] => s.activeDisplayLines();
+// Freeze only the bounded live window while reading it. Incoming data keeps
+// filling the store's ring, so trimming that ring cannot replace a visible row.
+const pausedLiveLines = shallowRef<DebugLogLine[] | null>(null);
+const displayLines = (): DebugLogLine[] =>
+  !s.activeChipId && !s.historyMode && pausedLiveLines.value
+    ? pausedLiveLines.value
+    : s.activeDisplayLines();
+watch(
+  () => s.logWindowLines,
+  (limit) => {
+    if (pausedLiveLines.value && pausedLiveLines.value.length > limit)
+      pausedLiveLines.value = pausedLiveLines.value.slice(-limit);
+  },
+);
 
 const scrollRef = ref<HTMLDivElement | null>(null);
 
@@ -93,6 +115,7 @@ const HEX_DUMP_INSET_Y = 12;
 
 const rowProbeRef = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
+let savedScrollLeft = 0;
 const viewportHeight = ref(0);
 const measuredRowHeight = ref(0);
 
@@ -215,6 +238,7 @@ function applyScrollTop(el: HTMLElement, top: number): void {
 // Per-tab scroll lock. Key: activeChipId (null = "All" tab).
 // Each tab maintains its own pause state independently.
 const lockByTab = reactive(new Map<string | null, boolean>());
+let viewActive = true;
 
 const lockAutoScroll = computed({
   get: (): boolean => lockByTab.get(s.activeChipId ?? null) ?? false,
@@ -226,7 +250,7 @@ const lockAutoScroll = computed({
 async function scrollToBottom(): Promise<void> {
   await nextTick();
   const el = scrollRef.value;
-  if (!el || lockAutoScroll.value) return;
+  if (!viewActive || !el || lockAutoScroll.value) return;
   // Both panes derive the target from the row model: reading scrollHeight would
   // force a synchronous layout on every batch.
   applyScrollTop(el, maxScrollTop.value);
@@ -293,9 +317,23 @@ watchLayoutChange(() => props.hexBytesPerRow);
 function onScroll(): void {
   const el = scrollRef.value;
   if (!el) return;
+  if (!viewActive) return;
+  savedScrollLeft = el.scrollLeft;
   scrollTop.value = el.scrollTop;
   if (el.clientHeight > 0) viewportHeight.value = el.clientHeight;
-  lockAutoScroll.value = maxScrollTop.value - scrollTop.value >= 80;
+  lockAutoScroll.value =
+    s.historyMode ||
+    (s.activeFilterPinned && s.activeChipId !== null) ||
+    maxScrollTop.value - scrollTop.value >= 80;
+  if (!s.activeChipId && !s.historyMode) {
+    if (lockAutoScroll.value && !pausedLiveLines.value)
+      pausedLiveLines.value = [...s.activeDisplayLines()];
+    else if (!lockAutoScroll.value && pausedLiveLines.value) {
+      pausedLiveLines.value = null;
+      void scrollToBottom();
+    }
+  } else if (s.activeChipId && lockAutoScroll.value)
+    s.activeFilterPinned = true;
   void onScrollEdge();
 }
 
@@ -313,15 +351,125 @@ async function resumeScroll(): Promise<void> {
   // window instead of to the live tail — the buffer under the pane is a
   // different one, and on a filter tab it is pinned against the live refresh.
   if (s.historyMode) s.exitHistoryMode();
-  if (s.activeFilterPinned) await s.loadActiveFilterTail();
+  pausedLiveLines.value = null;
+  if (s.activeFilterPinned) {
+    await s.loadActiveFilterTail();
+    if (s.filterReadError) return;
+  }
+  historyNotice.value = "";
+  contextReturn.value = null;
   lockAutoScroll.value = false;
   await scrollToBottom();
 }
 
+const historyNotice = ref("");
+const searchNotice = ref("");
+const contextReturn = ref<{ id: string; top: number } | null>(null);
+const contextSourceId = ref<string | null>(null);
+const historyReceivedAt = ref(0);
+let retryHistory: "entry" | "start" | "older" | "newer" | "context" = "entry";
+watch(
+  () => s.historyMode,
+  (active) => {
+    if (active) historyReceivedAt.value = s.receivedLineCount;
+  },
+);
+watch(
+  () => s.archiveSessionRevision,
+  () => {
+    historyNotice.value = "";
+    contextReturn.value = null;
+    contextSourceId.value = null;
+    pausedLiveLines.value = null;
+  },
+);
+const historyNewLines = computed(() =>
+  Math.max(0, s.receivedLineCount - historyReceivedAt.value),
+);
+const readError = computed(() =>
+  s.activeChipId
+    ? (s.filterReadError ??
+      (contextSourceId.value === s.activeChipId ? s.historyError : null))
+    : s.historyError,
+);
+
+async function startHistory(): Promise<void> {
+  retryHistory = "start";
+  historyNotice.value = "";
+  const wasLocked = lockAutoScroll.value;
+  lockAutoScroll.value = true;
+  if (!(await s.jumpToSessionStart())) {
+    lockAutoScroll.value = wasLocked;
+    if (!s.historyError)
+      historyNotice.value = t("serialDebug.log.historyEmpty");
+    return;
+  }
+  await nextTick();
+  if (scrollRef.value) applyScrollTop(scrollRef.value, 0);
+}
+async function showContext(): Promise<void> {
+  const id = s.activeChipId;
+  const items = displayLines();
+  const match = currentMatchLineId.value;
+  const line =
+    items.find((item) => item.id === match) ??
+    items[props.hexView ? 0 : Math.floor(scrollTop.value / rowHeight.value)];
+  if (!id || !line?.archiveLineNo) return;
+  const contextLineNo = line.archiveLineNo;
+  contextSourceId.value = id;
+  retryHistory = "context";
+  const revision = s.archiveSessionRevision;
+  const top = scrollTop.value;
+  s.activeFilterPinned = true;
+  if (
+    !(await s.jumpToLine(
+      contextLineNo,
+      () =>
+        revision === s.archiveSessionRevision &&
+        s.activeChipId === id &&
+        viewActive,
+    ))
+  )
+    return;
+  contextReturn.value = { id, top };
+  lockByTab.set(null, true);
+  await s.setActiveChip(null);
+  await nextTick();
+  const row = props.hexView
+    ? hexViewRenderer.rowOfLine(
+        displayLines(),
+        props.hexBytesPerRow,
+        s.historyEntryOffsetLines,
+      )
+    : s.historyEntryOffsetLines;
+  if (scrollRef.value)
+    applyScrollTop(scrollRef.value, row * rowHeight.value + insetTop.value);
+}
+async function backToResults(): Promise<void> {
+  const previous = contextReturn.value;
+  if (!previous || !s.watchChips.some((chip) => chip.id === previous.id))
+    return;
+  contextReturn.value = null;
+  lockByTab.set(previous.id, true);
+  await s.setActiveChip(previous.id, true);
+  await nextTick();
+  if (scrollRef.value) applyScrollTop(scrollRef.value, previous.top);
+}
+async function retryRead(): Promise<void> {
+  if (s.filterReadError) {
+    if (s.filterRetryKind === "older") await loadOlderFilterMatchesAtTop();
+    else await s.loadActiveFilterTail();
+  } else if (retryHistory === "start") await startHistory();
+  else if (retryHistory === "older") await loadOlderHistoryAtTop();
+  else if (retryHistory === "newer") await loadNewerHistoryAtBottom();
+  else if (retryHistory === "context") await showContext();
+  else await enterHistory();
+}
+
 // ── full-session scrollback ("All" tab) ─────────────────────────────────
 // Scrolling past the top of the live ring buffer switches the pane over to a
-// bounded sliding window on the Rust session archive; scrolling back past its
-// end switches back. The two buffers are never concatenated — see
+// bounded sliding window on the Rust session archive. Back to live explicitly
+// returns to the live buffer. The two buffers are never concatenated — see
 // `useSerialDebugHistory` for why that is not merely a simplification.
 
 /**
@@ -353,18 +501,23 @@ function compensateScroll(
 }
 
 async function enterHistory(): Promise<void> {
+  retryHistory = "entry";
   const el = scrollRef.value;
   if (!el) return;
   const wasLocked = lockAutoScroll.value;
+  historyNotice.value = "";
   // Explicit, not incidental: the mode switch changes the id of the last line,
   // which is exactly what the follow-tail watcher tracks, so it fires once on
   // the switch. `scrollToBottom` bails out while the lock is set.
   lockAutoScroll.value = true;
   const entered = await s.enterHistoryMode(s.lines.length);
   if (!entered) {
+    if (!s.historyError)
+      historyNotice.value = t("serialDebug.log.historyEmpty");
     lockAutoScroll.value = wasLocked;
     return;
   }
+  pausedLiveLines.value = null;
   await nextTick();
   const offset = s.historyEntryOffsetLines;
   const row = props.hexView
@@ -374,9 +527,9 @@ async function enterHistory(): Promise<void> {
 }
 
 async function loadOlderHistoryAtTop(): Promise<void> {
+  retryHistory = "older";
   const el = scrollRef.value;
   if (!el) return;
-  const beforeTop = scrollTop.value;
   const { prepended, reanchored } = await s.loadOlderHistory();
   if (!prepended && !reanchored) return;
   await nextTick();
@@ -386,13 +539,13 @@ async function loadOlderHistoryAtTop(): Promise<void> {
     applyScrollTop(el, 0);
     return;
   }
-  compensateScroll(el, beforeTop, headRowsForPrepend(prepended));
+  compensateScroll(el, scrollTop.value, headRowsForPrepend(prepended));
 }
 
 async function loadNewerHistoryAtBottom(): Promise<void> {
+  retryHistory = "newer";
   const el = scrollRef.value;
   if (!el) return;
-  const beforeTop = scrollTop.value;
   const before = displayLines();
   const dropped = await s.loadNewerHistory();
   // Appended rows land below the viewport; only what left the head moves it.
@@ -401,13 +554,13 @@ async function loadNewerHistoryAtBottom(): Promise<void> {
     ? hexViewRenderer.rowOfLine(before, props.hexBytesPerRow, dropped)
     : dropped;
   await nextTick();
-  compensateScroll(el, beforeTop, -rows);
+  compensateScroll(el, scrollTop.value, -rows);
 }
 
 /**
  * Back at the bottom of a paged-back filter tab: put the window on the newest
- * matches and start following them again. The mirror of the All tab leaving
- * history mode at the same edge.
+ * matches and start following them again. The All tab instead stays in history
+ * until Back to live is selected.
  *
  * The scroll position is re-applied by hand because the window shrinks back to
  * one page here — the follow-tail watcher only fires when the id of the *last*
@@ -422,11 +575,10 @@ async function reanchorFilterTailAtBottom(): Promise<void> {
 
 async function loadOlderFilterMatchesAtTop(): Promise<void> {
   const el = scrollRef.value;
-  const beforeTop = scrollTop.value;
   const prepended = await s.loadOlderActiveFilterMatches();
   if (prepended <= 0 || !el) return;
   await nextTick();
-  compensateScroll(el, beforeTop, headRowsForPrepend(prepended));
+  compensateScroll(el, scrollTop.value, headRowsForPrepend(prepended));
 }
 
 /**
@@ -436,22 +588,22 @@ async function loadOlderFilterMatchesAtTop(): Promise<void> {
  * (`historyAtSessionStart` / `historyAtArchiveEnd` / `activeFilterFullyLoaded`).
  */
 async function onScrollEdge(): Promise<void> {
-  if (s.historyLoading) return;
+  if (s.historyLoading || (s.activeChipId ? s.filterReadError : s.historyError))
+    return;
   // Not scrollable at all: there is no "the user scrolled up" to react to, and
   // entering history mode here would lock auto-scroll for no reason.
   if (maxScrollTop.value <= 0) return;
   // Filter tabs page backwards through their own match list, not the archive
-  // window, so they stop here — there is no history mode to enter and no
-  // bottom-edge case (the tail is reloaded on tab switch and live refresh).
+  // window, so their top and bottom edges use the match paging operations.
   if (s.activeChipId !== null) {
-    if (scrollTop.value <= rowHeight.value) {
+    if (scrollTop.value <= rowHeight.value * 6) {
       if (!s.activeFilterLoading && !s.activeFilterFullyLoaded) {
         await loadOlderFilterMatchesAtTop();
       }
       return;
     }
     if (
-      maxScrollTop.value - scrollTop.value <= rowHeight.value &&
+      maxScrollTop.value - scrollTop.value <= rowHeight.value * 6 &&
       s.activeFilterPinned &&
       !s.activeFilterLoading
     ) {
@@ -459,7 +611,7 @@ async function onScrollEdge(): Promise<void> {
     }
     return;
   }
-  if (scrollTop.value <= rowHeight.value) {
+  if (scrollTop.value <= rowHeight.value * 6) {
     if (!s.historyMode) {
       await enterHistory();
     } else if (!s.historyAtSessionStart) {
@@ -468,12 +620,8 @@ async function onScrollEdge(): Promise<void> {
     return;
   }
   if (!s.historyMode) return;
-  if (maxScrollTop.value - scrollTop.value > rowHeight.value) return;
-  if (s.historyAtArchiveEnd) {
-    await resumeScroll();
-  } else {
-    await loadNewerHistoryAtBottom();
-  }
+  if (maxScrollTop.value - scrollTop.value > rowHeight.value * 6) return;
+  if (!s.historyAtArchiveEnd) await loadNewerHistoryAtBottom();
 }
 
 /**
@@ -485,15 +633,19 @@ async function onScrollEdge(): Promise<void> {
 async function searchWholeSession(): Promise<void> {
   const keyword = searchText.value.trim();
   if (!keyword) return;
-  const existing = s.watchChips.find(
-    (c) => c.keyword === keyword && !c.useRegex,
-  );
-  if (existing) {
-    await s.setActiveChip(existing.id);
-  } else if ((await s.addChip(keyword, false)) !== "ok") {
-    return;
+  searchNotice.value = "";
+  try {
+    const existing = s.watchChips.find(
+      (c) => c.keyword === keyword && !c.useRegex,
+    );
+    if (existing) await s.setActiveChip(existing.id);
+    else if ((await s.addChip(keyword, false)) !== "ok") return;
+    closeSearch();
+  } catch (e) {
+    searchNotice.value = t("serialDebug.search.failed", {
+      msg: e instanceof Error ? e.message : String(e),
+    });
   }
-  closeSearch();
 }
 
 // Only the windowed rows are formatted, and the result is byte-identical to the
@@ -520,6 +672,55 @@ function spanStyle(style: AnsiStyle): Record<string, string | undefined> {
 }
 
 const ctxMenu = ref<{ x: number; y: number; selected: string } | null>(null);
+const ctxMenuRef = ref<HTMLElement | null>(null);
+const {
+  state: copyState,
+  message: copyMessage,
+  copy: copyText,
+} = useCopyFeedback();
+const { style: ctxMenuStyle } = useFloatingPanel(
+  ctxMenuRef,
+  () => ctxMenu.value !== null,
+  () =>
+    ctxMenu.value
+      ? {
+          left: ctxMenu.value.x,
+          right: ctxMenu.value.x,
+          top: ctxMenu.value.y,
+          bottom: ctxMenu.value.y,
+        }
+      : null,
+);
+watch(ctxMenu, async (menu) => {
+  if (menu) {
+    await nextTick();
+    if (ctxMenu.value)
+      ctxMenuRef.value?.querySelector<HTMLButtonElement>("button")?.focus();
+  }
+});
+function onMenuKey(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    dismissCtx(true);
+    return;
+  }
+  const buttons = [
+    ...(ctxMenuRef.value?.querySelectorAll<HTMLButtonElement>("button") ?? []),
+  ];
+  const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+    event.preventDefault();
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? buttons.length - 1
+          : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) %
+            buttons.length;
+    buttons[next]?.focus();
+  }
+}
 
 // Known limitation of the virtualized pane: the native selection can only cover
 // mounted rows, so a selection dragged past the viewport stops at the rows that
@@ -538,26 +739,29 @@ function onContextMenu(ev: MouseEvent): void {
 
 function copy(): void {
   if (!ctxMenu.value) return;
-  void navigator.clipboard.writeText(ctxMenu.value.selected);
-  ctxMenu.value = null;
+  void copyText(ctxMenu.value.selected);
+  dismissCtx(true);
 }
 
 function showCtxPopup(mode: "hex" | "ascii"): void {
   if (!ctxMenu.value) return;
   const bytes = new TextEncoder().encode(ctxMenu.value.selected);
+  dismissCtx(true);
   s.showHexPopup(bytes, mode);
-  ctxMenu.value = null;
 }
 
-function dismissCtx(): void {
+function dismissCtx(restore = false): void {
   ctxMenu.value = null;
+  if (restore) containerRef.value?.focus();
 }
 
 let savedScrollTop: number | null = null;
 
 onDeactivated(() => {
   ctxMenu.value = null;
-  savedScrollTop = scrollRef.value?.scrollTop ?? null;
+  // KeepAlive may detach the pane before this hook, leaving DOM scrollTop at 0.
+  savedScrollTop = scrollTop.value;
+  viewActive = false;
 });
 
 onActivated(async () => {
@@ -571,6 +775,8 @@ onActivated(async () => {
     applyScrollTop(el, maxScrollTop.value);
   }
   savedScrollTop = null;
+  el.scrollLeft = savedScrollLeft;
+  viewActive = true;
 });
 
 const containerRef = ref<HTMLDivElement | null>(null);
@@ -699,13 +905,25 @@ async function scrollToMatch(): Promise<void> {
 }
 
 function onContainerKeydown(ev: KeyboardEvent): void {
-  if (ev.ctrlKey && ev.key === "f") {
+  if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
+    const selected = window.getSelection()?.toString() ?? "";
+    if (selected) {
+      ev.preventDefault();
+      const rect = containerRef.value!.getBoundingClientRect();
+      ctxMenu.value = {
+        x: rect.left + 12,
+        y: Math.min(rect.bottom - 12, window.innerHeight - 16),
+        selected,
+      };
+    }
+  } else if (ev.ctrlKey && ev.key === "f") {
     ev.preventDefault();
     void openSearch();
   }
 }
 
 function onSearchKeydown(ev: KeyboardEvent): void {
+  if (ev.isComposing || ev.keyCode === 229) return;
   if (ev.key === "Escape") {
     ev.preventDefault();
     closeSearch();
@@ -721,8 +939,7 @@ async function writeFile(
   _ext: string,
   mimeType: string,
 ): Promise<void> {
-  const content = chunks.join("");
-  const blob = new Blob([content], { type: `${mimeType};charset=utf-8` });
+  const blob = new Blob(chunks, { type: `${mimeType};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -740,6 +957,7 @@ function isExportCurrent(revision: number): boolean {
 }
 
 function showExportCancelled(): void {
+  exportFailed.value = true;
   exportNotice.value = t("serialDebug.log.exportCancelled");
 }
 
@@ -799,68 +1017,84 @@ async function streamExportChunks(
 }
 
 async function saveLog(): Promise<void> {
+  if (exporting.value) return;
+  exporting.value = true;
+  exportFailed.value = false;
   // Capture the export source before opening an async save dialog. Reactive tab
   // changes while the dialog or a page read is pending must not redirect it.
   const sourceFilterId = activeChip.value?.id ?? null;
   const revision = s.archiveSessionRevision;
   exportNotice.value = "";
   const defaultName = `${props.exportTitle}-${makeStamp()}.txt`;
-  if (isTauriRuntime()) {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    if (!isExportCurrent(revision)) {
-      showExportCancelled();
+  try {
+    if (isTauriRuntime()) {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      if (!isExportCurrent(revision)) {
+        showExportCancelled();
+        return;
+      }
+      const { invoke } = await import("@tauri-apps/api/core");
+      if (!isExportCurrent(revision)) {
+        showExportCancelled();
+        return;
+      }
+      const path = await save({
+        defaultPath: defaultName,
+        filters: [{ name: "TXT", extensions: ["txt"] }],
+      });
+      if (!isExportCurrent(revision)) {
+        showExportCancelled();
+        return;
+      }
+      if (!path) return;
+      // Authorize this dialog-chosen save path for the chunked writes below.
+      await invoke("register_dialog_path", { path });
+      if (!isExportCurrent(revision)) {
+        showExportCancelled();
+        return;
+      }
+      const completed = await streamExportChunks(
+        sourceFilterId,
+        revision,
+        async (chunk, isFirstChunk) => {
+          if (!isExportCurrent(revision)) return;
+          if (isFirstChunk) {
+            await invoke("write_text_file", { path, content: chunk });
+          } else {
+            await invoke("append_text_file", { path, content: chunk });
+          }
+        },
+      );
+      if (!completed || !isExportCurrent(revision)) showExportCancelled();
+      else exportNotice.value = t("serialDebug.log.exportSuccess");
       return;
     }
-    const { invoke } = await import("@tauri-apps/api/core");
-    if (!isExportCurrent(revision)) {
-      showExportCancelled();
-      return;
-    }
-    const path = await save({
-      defaultPath: defaultName,
-      filters: [{ name: "TXT", extensions: ["txt"] }],
-    });
-    if (!isExportCurrent(revision)) {
-      showExportCancelled();
-      return;
-    }
-    if (!path) return;
-    // Authorize this dialog-chosen save path for the chunked writes below.
-    await invoke("register_dialog_path", { path });
-    if (!isExportCurrent(revision)) {
-      showExportCancelled();
-      return;
-    }
+
+    const chunks: string[] = [];
     const completed = await streamExportChunks(
       sourceFilterId,
       revision,
-      async (chunk, isFirstChunk) => {
-        if (!isExportCurrent(revision)) return;
-        if (isFirstChunk) {
-          await invoke("write_text_file", { path, content: chunk });
-        } else {
-          await invoke("append_text_file", { path, content: chunk });
-        }
+      async (chunk) => {
+        chunks.push(chunk);
       },
     );
-    if (!completed || !isExportCurrent(revision)) showExportCancelled();
-    return;
+    if (!completed || !isExportCurrent(revision)) {
+      showExportCancelled();
+      return;
+    }
+    await writeFile(defaultName, chunks, "txt", "text/plain");
+    if (!isExportCurrent(revision)) showExportCancelled();
+    else exportNotice.value = t("serialDebug.log.exportSuccess");
+  } catch (error) {
+    exportFailed.value = true;
+    exportNotice.value = isExportCurrent(revision)
+      ? t("serialDebug.log.exportFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      : t("serialDebug.log.exportCancelled");
+  } finally {
+    exporting.value = false;
   }
-
-  const chunks: string[] = [];
-  const completed = await streamExportChunks(
-    sourceFilterId,
-    revision,
-    async (chunk) => {
-      chunks.push(chunk);
-    },
-  );
-  if (!completed || !isExportCurrent(revision)) {
-    showExportCancelled();
-    return;
-  }
-  await writeFile(defaultName, chunks, "txt", "text/plain");
-  if (!isExportCurrent(revision)) showExportCancelled();
 }
 </script>
 
@@ -868,19 +1102,34 @@ async function saveLog(): Promise<void> {
   <div
     ref="containerRef"
     tabindex="0"
-    class="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--ty-border)] bg-[var(--ty-canvas)] outline-none"
+    class="ty-card relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--ty-border)] bg-[var(--ty-log-bg)] outline-none"
     @keydown="onContainerKeydown"
   >
     <div
       v-if="exportNotice"
-      class="border-b border-[var(--ty-border)] px-3 py-1 text-xs text-[var(--ty-warning)]"
-      role="alert"
+      class="border-b border-[var(--ty-border)] px-3 py-1 text-xs break-words"
+      :class="
+        exportFailed ? 'text-[var(--ty-warning)]' : 'text-[var(--ty-success)]'
+      "
+      :role="exportFailed ? 'alert' : 'status'"
     >
       {{ exportNotice }}
     </div>
+    <p
+      v-if="copyMessage"
+      :role="copyState === 'failed' ? 'alert' : 'status'"
+      class="px-3 py-1 text-xs"
+      :class="
+        copyState === 'failed'
+          ? 'text-[var(--ty-danger)]'
+          : 'text-[var(--ty-success)]'
+      "
+    >
+      {{ copyMessage }}
+    </p>
     <!-- toolbar -->
     <div
-      class="log-toolbar flex items-center gap-2 border-b border-[var(--ty-border)] px-3 py-1.5"
+      class="log-toolbar flex items-center gap-1.5 border-b border-[var(--ty-border)] px-2 py-1.5"
     >
       <span class="toolbar-title">{{ t("serialDebug.log.title") }}</span>
 
@@ -890,6 +1139,7 @@ async function saveLog(): Promise<void> {
         class="btn-tool"
         :class="{ 'btn-tool-active': s.showTimestamp }"
         :aria-label="t('serialDebug.log.toggleTimestamp')"
+        :aria-pressed="s.showTimestamp"
         @click="s.showTimestamp = !s.showTimestamp"
       >
         <FontAwesomeIcon :icon="['fas', 'clock']" class="size-3 shrink-0" />
@@ -900,12 +1150,27 @@ async function saveLog(): Promise<void> {
         class="btn-tool"
         :class="{ 'btn-tool-active': s.showDirBadge }"
         :aria-label="t('serialDebug.log.toggleDirBadge')"
+        :aria-pressed="s.showDirBadge"
         @click="s.showDirBadge = !s.showDirBadge"
       >
         <FontAwesomeIcon :icon="['fas', 'tag']" class="size-3 shrink-0" />
         {{ t("serialDebug.log.toggleDirBadge") }}
       </button>
 
+      <button
+        v-if="!activeChip && !s.historyMode"
+        type="button"
+        class="btn-tool"
+        :disabled="s.historyLoading"
+        :aria-label="t('serialDebug.log.history')"
+        @click="enterHistory"
+      >
+        <FontAwesomeIcon
+          :icon="['fas', 'clock-rotate-left']"
+          class="size-3 shrink-0"
+        />
+        {{ t("serialDebug.log.history") }}
+      </button>
       <button
         v-if="lockAutoScroll"
         type="button"
@@ -920,7 +1185,9 @@ async function saveLog(): Promise<void> {
         {{ t(scrollBadgeKey) }}
       </button>
 
-      <div class="ml-auto flex items-center gap-1">
+      <div
+        class="log-actions ml-auto flex min-w-0 flex-wrap items-center gap-1"
+      >
         <!-- auto-save toggle. Green tracks the *setting*, the label tracks
              whether a file is actually being written (needs an open port). -->
         <button
@@ -1001,14 +1268,19 @@ async function saveLog(): Promise<void> {
           type="button"
           class="btn-tool"
           :aria-label="t('serialDebug.log.saveLog')"
-          :disabled="!canSaveLog"
+          :disabled="!canSaveLog || exporting"
+          :aria-busy="exporting"
           @click="saveLog"
         >
           <FontAwesomeIcon
             :icon="['fas', 'download']"
             class="size-3 shrink-0"
           />
-          {{ t("serialDebug.log.saveLog") }}
+          {{
+            exporting
+              ? t("serialDebug.log.exporting")
+              : t("serialDebug.log.saveLog")
+          }}
         </button>
         <button
           type="button"
@@ -1025,9 +1297,101 @@ async function saveLog(): Promise<void> {
       </div>
     </div>
 
+    <div v-if="s.historyMode && !activeChip" class="history-status">
+      <div class="history-position">
+        <strong>{{ t("serialDebug.log.historyReading") }}</strong>
+        <span>{{
+          t("serialDebug.log.historyRange", {
+            start: s.historyStartLineNo,
+            end: s.historyEndLineNo,
+            total: s.historyTotalLines,
+          })
+        }}</span>
+        <span>{{
+          t(
+            s.open
+              ? "serialDebug.log.receiving"
+              : "serialDebug.log.sessionClosed",
+          )
+        }}</span>
+        <span v-if="historyNewLines > 0">{{
+          t("serialDebug.log.newLines", { count: historyNewLines })
+        }}</span>
+      </div>
+      <div class="history-controls">
+        <button
+          type="button"
+          class="btn-tool"
+          :disabled="s.historyLoading || s.historyAtSessionStart"
+          @click="startHistory"
+        >
+          {{ t("serialDebug.log.sessionStart") }}
+        </button>
+        <button type="button" class="btn-tool" @click="openSearch">
+          {{ t("serialDebug.log.filterToggle") }}
+        </button>
+        <button
+          v-if="contextReturn"
+          type="button"
+          class="btn-tool"
+          @click="backToResults"
+        >
+          {{ t("serialDebug.search.backToResults") }}
+        </button>
+      </div>
+    </div>
+    <p v-if="s.archiveLimitReached" class="history-notice" role="status">
+      {{ t("serialDebug.log.archiveStopped") }}
+    </p>
+    <div v-if="readError" class="history-notice" role="alert">
+      <span>{{
+        s.activeChipId && s.filterReadError
+          ? t("serialDebug.log.filterReadFailed", { msg: s.filterReadError })
+          : t("serialDebug.log.historyLoadFailed", { msg: readError })
+      }}</span>
+      <button
+        type="button"
+        class="btn-tool"
+        :disabled="s.historyLoading || s.activeFilterLoading"
+        @click="retryRead"
+      >
+        {{ t("serialDebug.log.retry") }}
+      </button>
+    </div>
+    <p
+      v-if="historyNotice || searchNotice"
+      class="history-notice"
+      role="status"
+    >
+      {{ historyNotice || searchNotice }}
+    </p>
+    <div
+      v-if="s.historyMode && !activeChip"
+      class="history-load-state"
+      role="status"
+    >
+      {{
+        t(
+          s.historyLoading
+            ? "serialDebug.log.historyLoading"
+            : "serialDebug.log.historyReady",
+        )
+      }}
+    </div>
+
     <!-- chip bar -->
     <SerialDebugChipBar />
 
+    <div v-if="activeChip" class="history-controls filter-context">
+      <button
+        type="button"
+        class="btn-tool"
+        :disabled="!displayLines().length || s.historyLoading"
+        @click="showContext"
+      >
+        {{ t("serialDebug.search.context") }}
+      </button>
+    </div>
     <!-- Older matches load themselves when the pane reaches the top; this only
          says so, and says when a read is in flight. Rendered on the same
          condition as before (not only while loading) so it appears and
@@ -1038,7 +1402,7 @@ async function saveLog(): Promise<void> {
       class="load-hint flex items-center gap-1 border-b border-[var(--ty-border)] px-3 py-1"
     >
       <FontAwesomeIcon
-        :icon="s.activeFilterLoading ? faCircleNotch : ['fas', 'arrow-up']"
+        :icon="s.activeFilterLoading ? faCircleNotch : faArrowUp"
         class="size-3 shrink-0"
         :class="{ 'fa-spin': s.activeFilterLoading }"
       />
@@ -1077,8 +1441,16 @@ async function saveLog(): Promise<void> {
       </span>
       <!-- In history mode the pane holds a window on the archive, not the live
            buffer, so say so rather than let the count read as session-wide. -->
-      <span v-if="!activeChip && s.historyMode" class="search-scope-hint">
-        {{ t("serialDebug.search.scopeHistory") }}
+      <span class="search-scope-hint">
+        {{
+          t(
+            activeChip
+              ? "serialDebug.search.scopeFilter"
+              : s.historyMode
+                ? "serialDebug.search.scopeHistory"
+                : "serialDebug.search.scopeWindow",
+          )
+        }}
       </span>
       <button
         v-if="searchText.trim()"
@@ -1089,6 +1461,14 @@ async function saveLog(): Promise<void> {
       >
         <FontAwesomeIcon :icon="['fas', 'filter']" class="size-3 shrink-0" />
         {{ t("serialDebug.search.wholeSession") }}
+      </button>
+      <button
+        v-if="activeChip"
+        type="button"
+        class="btn-tool"
+        @click="showContext"
+      >
+        {{ t("serialDebug.search.context") }}
       </button>
       <button
         type="button"
@@ -1227,34 +1607,97 @@ async function saveLog(): Promise<void> {
     </div>
 
     <!-- right-click context menu -->
-    <div
-      v-if="ctxMenu"
-      class="ctx-menu fixed z-50 rounded-lg border border-[var(--ty-border)] bg-[var(--ty-surface)] py-1 shadow-lg"
-      :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
-      @click.stop
-    >
-      <button type="button" class="menu-item" @click="copy">
-        {{ t("serialDebug.hexPopup.copy") }}
-      </button>
-      <button type="button" class="menu-item" @click="showCtxPopup('hex')">
-        {{ t("serialDebug.hexPopup.toHex") }}
-      </button>
-      <button type="button" class="menu-item" @click="showCtxPopup('ascii')">
-        {{ t("serialDebug.hexPopup.toAscii") }}
-      </button>
-    </div>
-    <div
-      v-if="ctxMenu"
-      class="fixed inset-0 z-40"
-      @click="dismissCtx"
-      @contextmenu.prevent="dismissCtx"
-    />
+    <Teleport to="body">
+      <div
+        v-if="ctxMenu"
+        ref="ctxMenuRef"
+        role="menu"
+        :aria-label="t('serialDebug.log.selectionActions')"
+        @keydown="onMenuKey"
+        @focusout="
+          (e) => {
+            if (
+              e.relatedTarget &&
+              !ctxMenuRef?.contains(e.relatedTarget as Node)
+            )
+              dismissCtx();
+          }
+        "
+        class="ctx-menu fixed z-50 rounded-lg border border-[var(--ty-border)] bg-[var(--ty-surface)] py-1 shadow-lg"
+        :style="ctxMenuStyle"
+        @click.stop
+      >
+        <button type="button" role="menuitem" class="menu-item" @click="copy">
+          {{ t("serialDebug.hexPopup.copy") }}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="menu-item"
+          @click="showCtxPopup('hex')"
+        >
+          {{ t("serialDebug.hexPopup.toHex") }}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="menu-item"
+          @click="showCtxPopup('ascii')"
+        >
+          {{ t("serialDebug.hexPopup.toAscii") }}
+        </button>
+      </div>
+      <div
+        v-if="ctxMenu"
+        class="fixed inset-0 z-40"
+        @click="dismissCtx()"
+        @contextmenu.prevent="dismissCtx()"
+      />
+    </Teleport>
   </div>
 </template>
 
 <style scoped>
+.history-status,
+.history-notice,
+.history-controls,
+.history-position {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.history-status {
+  justify-content: space-between;
+  padding: 0.4rem 0.75rem;
+  border-bottom: 1px solid var(--ty-border);
+  font-size: 0.75rem;
+  background: var(--ty-surface-muted);
+}
+.history-position {
+  color: var(--ty-text-muted);
+}
+.history-position strong {
+  color: var(--ty-text);
+}
+.history-notice {
+  padding: 0.4rem 0.75rem;
+  border-bottom: 1px solid var(--ty-border);
+  color: var(--ty-text);
+  font-size: 0.75rem;
+}
+.history-load-state {
+  padding: 0.2rem 0.75rem;
+  color: var(--ty-text-muted);
+  font-size: 0.75rem;
+}
+.filter-context {
+  padding: 0.2rem 0.75rem;
+}
 /* toolbar */
 .log-toolbar {
+  flex-wrap: wrap;
+  flex-shrink: 0;
   background: var(--ty-surface);
 }
 .toolbar-title {
@@ -1342,9 +1785,9 @@ async function saveLog(): Promise<void> {
   font-size: 0.7rem;
   padding: 0.2rem 0.5rem;
   border-radius: 9999px;
-  background: color-mix(in srgb, var(--ty-accent, #f97316) 15%, transparent);
-  color: var(--ty-accent, #f97316);
-  border: 1px solid var(--ty-accent, #f97316);
+  background: color-mix(in srgb, var(--ty-warning) 15%, transparent);
+  color: var(--ty-warning);
+  border: 1px solid var(--ty-warning);
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -1352,7 +1795,7 @@ async function saveLog(): Promise<void> {
     opacity 0.15s ease;
 }
 .paused-badge:hover {
-  background: color-mix(in srgb, var(--ty-accent, #f97316) 25%, transparent);
+  background: color-mix(in srgb, var(--ty-warning) 25%, transparent);
 }
 .autosave-toggle {
   display: inline-flex;
@@ -1366,7 +1809,7 @@ async function saveLog(): Promise<void> {
   font-size: 0.8125rem;
   white-space: nowrap;
   color: var(--ty-text-muted);
-  opacity: 0.55;
+  opacity: 1;
   transition:
     background-color 0.15s ease,
     color 0.15s ease,
@@ -1387,6 +1830,7 @@ async function saveLog(): Promise<void> {
 }
 /* search bar */
 .search-bar {
+  flex-wrap: wrap;
   background: var(--ty-surface);
 }
 .search-input {
@@ -1443,46 +1887,63 @@ async function saveLog(): Promise<void> {
 }
 /* log lines */
 .line {
+  --line-background: var(--ty-log-bg);
   display: flex;
   align-items: baseline;
   gap: 0.625rem;
   padding: 0.1875rem 0.625rem;
   font-size: inherit;
+  min-height: calc(1.5em + 0.375rem);
   /* Fixed row height is what makes index-based virtual scrolling correct;
      keep this in sync with estimateRowHeight() in the script block. */
   line-height: 1.5;
-}
-.line[data-dir="tx"] {
-}
-.line[data-dir="rx"] {
 }
 .line[data-dir="sys"] {
   color: var(--ty-text-muted);
   font-style: italic;
 }
 .line-search-match {
+  --line-background: color-mix(
+    in srgb,
+    var(--ty-primary) 12%,
+    var(--ty-log-bg)
+  );
   background: color-mix(in srgb, var(--ty-primary) 12%, transparent) !important;
 }
 .line-search-current {
+  --line-background: color-mix(
+    in srgb,
+    var(--ty-primary) 28%,
+    var(--ty-log-bg)
+  );
   background: color-mix(in srgb, var(--ty-primary) 28%, transparent) !important;
   outline: 1px solid color-mix(in srgb, var(--ty-primary) 45%, transparent);
   outline-offset: -1px;
 }
 .prefix {
+  position: sticky;
+  left: 0.625rem;
+  z-index: 1;
+  background: var(--line-background);
+  box-shadow:
+    -0.625rem 0 var(--line-background),
+    0.625rem 0 var(--line-background);
   display: flex;
-  align-items: baseline;
+  align-self: stretch;
+  align-items: center;
+  line-height: 1;
   gap: 0.25rem;
   flex-shrink: 0;
   white-space: nowrap;
 }
 .ts {
   color: var(--ty-text-muted);
-  font-size: 0.85em;
+  font-size: max(0.85em, 0.6875rem);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
 }
 .dir-badge {
-  font-size: 0.7em;
+  font-size: max(0.7em, 0.625rem);
   font-weight: 700;
   font-family: system-ui, sans-serif;
   letter-spacing: 0.05em;
@@ -1492,16 +1953,22 @@ async function saveLog(): Promise<void> {
   text-align: center;
 }
 .line[data-dir="tx"] .dir-badge {
-  background: color-mix(in srgb, var(--ty-primary) 20%, transparent);
+  background: color-mix(in srgb, var(--ty-primary) 8%, transparent);
   color: var(--ty-primary);
 }
 .line[data-dir="rx"] .dir-badge {
-  background: color-mix(in srgb, var(--ty-success) 20%, transparent);
+  background: color-mix(in srgb, var(--ty-success) 8%, transparent);
   color: var(--ty-success);
 }
 .line[data-dir="sys"] .dir-badge {
-  background: color-mix(in srgb, var(--ty-text-muted) 15%, transparent);
+  background: color-mix(in srgb, var(--ty-text-muted) 8%, transparent);
   color: var(--ty-text-muted);
+}
+/* Keep metadata readable over the stronger current-match background. */
+.line.line-search-current,
+.line-search-current .ts,
+.line.line-search-current .dir-badge {
+  color: var(--ty-text);
 }
 .text {
   /* `pre`, not `pre-wrap`: soft wrapping would make row heights vary and break

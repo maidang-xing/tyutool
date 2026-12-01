@@ -72,9 +72,20 @@ export interface DebugLogLine {
   direction: DebugLineDirection;
   text: string; // already decoded (UTF-8, lossy) for ASCII view
   rawBytes?: Uint8Array; // kept when needed for hex view; undefined for 'sys' lines
+  archiveLineNo?: number; // only archive-backed lines have a session line anchor
 }
 
 export type SendMode = "ascii" | "hex";
+export interface SendHistoryEntry {
+  text: string;
+  /** null for text-only entries saved by older versions. */
+  mode: SendMode | null;
+  appendCrlf: boolean | null;
+  lastSentAt: number | null;
+  sendCount: number;
+  favorite: boolean;
+  name: string;
+}
 export type HexBytesPerRow = 8 | 16 | 32;
 
 export interface WatchChip {
@@ -85,10 +96,7 @@ export interface WatchChip {
 }
 
 export type SerialDebugFilterStatus =
-  | "pending"
-  | "backfilling"
-  | "complete"
-  | "failed";
+  "pending" | "backfilling" | "complete" | "failed";
 
 export interface SerialDebugFilterStats {
   filterId: string;

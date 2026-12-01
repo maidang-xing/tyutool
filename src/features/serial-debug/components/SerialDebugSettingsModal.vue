@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from "vue";
+import { computed, ref } from "vue";
+import { useModalFocus } from "@/composables/useModalFocus";
 import { useI18n } from "vue-i18n";
 import { useSerialDebugStore } from "@/stores/serial-debug";
 import TySelect from "@/components/TySelect.vue";
@@ -8,6 +9,8 @@ import TySwitch from "@/components/TySwitch.vue";
 const emit = defineEmits<{ close: [] }>();
 const s = useSerialDebugStore();
 const { t } = useI18n();
+const dialogRef = ref<HTMLElement | null>(null);
+useModalFocus(dialogRef, () => true, close);
 
 const dataBitsOptions = computed(() => [
   { value: "five", label: "5" },
@@ -26,22 +29,24 @@ const stopBitsOptions = computed(() => [
   { value: "two", label: "2" },
 ]);
 
-function onKeydown(e: KeyboardEvent): void {
-  if (e.key === "Escape") emit("close");
+function close(): void {
+  emit("close");
 }
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onUnmounted(() => window.removeEventListener("keydown", onKeydown));
 </script>
 
 <template>
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
+    ref="dialogRef"
+    tabindex="-1"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-[var(--ty-scrim)]"
     role="dialog"
     aria-modal="true"
     :aria-label="t('serialDebug.conn.settings')"
-    @click.self="emit('close')"
+    @click.self="close"
   >
-    <div class="ty-card w-[min(90vw,400px)] overflow-hidden">
+    <div
+      class="ty-card max-h-[calc(100dvh-2rem)] w-[min(90vw,400px)] overflow-y-auto shadow-[var(--ty-overlay-shadow)]"
+    >
       <div
         class="flex items-center justify-between border-b border-[var(--ty-border)] px-4 py-3"
       >
@@ -52,7 +57,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
           type="button"
           class="page-header-btn flex size-8 items-center justify-center rounded-lg"
           :aria-label="t('common.closeDialog')"
-          @click="emit('close')"
+          @click="close"
         >
           <FontAwesomeIcon :icon="['fas', 'xmark']" class="size-3.5" />
         </button>
@@ -65,6 +70,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
             }}</span>
             <TySelect
               v-model="s.dataBits"
+              :aria-label="t('serialDebug.conn.dataBits')"
               :options="dataBitsOptions"
               :disabled="s.open"
             />
@@ -75,6 +81,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
             }}</span>
             <TySelect
               v-model="s.parity"
+              :aria-label="t('serialDebug.conn.parity')"
               :options="parityOptions"
               :disabled="s.open"
             />
@@ -85,6 +92,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
             }}</span>
             <TySelect
               v-model="s.stopBits"
+              :aria-label="t('serialDebug.conn.stopBits')"
               :options="stopBitsOptions"
               :disabled="s.open"
             />
@@ -92,20 +100,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
         </div>
 
         <div class="check-row">
-          <div class="check-row__copy">
+          <div class="check-row__copy flex-col items-start">
             <span class="text-[var(--ty-text)]">{{
               t("serialDebug.conn.autoRelease")
             }}</span>
-            <FontAwesomeIcon
-              :icon="['fas', 'circle-info']"
-              class="size-3.5 cursor-help text-[var(--ty-text-muted)]"
-              :title="t('serialDebug.conn.autoReleaseTip')"
-            />
+            <p
+              id="serial-setting-autoRelease-hint"
+              class="text-xs leading-relaxed text-[var(--ty-text-muted)]"
+            >
+              {{ t("serialDebug.conn.autoReleaseTip") }}
+            </p>
           </div>
           <TySwitch
             v-model="s.autoRelease"
             size="sm"
             :aria-label="t('serialDebug.conn.autoRelease')"
+            aria-describedby="serial-setting-autoRelease-hint"
           />
         </div>
 
@@ -121,20 +131,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
         </div>
 
         <div class="check-row">
-          <div class="check-row__copy">
+          <div class="check-row__copy flex-col items-start">
             <span class="text-[var(--ty-text)]">{{
               t("serialDebug.conn.ansiParse")
             }}</span>
-            <FontAwesomeIcon
-              :icon="['fas', 'circle-info']"
-              class="size-3.5 cursor-help text-[var(--ty-text-muted)]"
-              :title="t('serialDebug.conn.ansiParseTip')"
-            />
+            <p
+              id="serial-setting-ansiParse-hint"
+              class="text-xs leading-relaxed text-[var(--ty-text-muted)]"
+            >
+              {{ t("serialDebug.conn.ansiParseTip") }}
+            </p>
           </div>
           <TySwitch
             v-model="s.ansiEnabled"
             size="sm"
             :aria-label="t('serialDebug.conn.ansiParse')"
+            aria-describedby="serial-setting-ansiParse-hint"
           />
         </div>
       </div>
@@ -159,7 +171,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
 .check-row__copy {
   display: inline-flex;
   min-width: 0;
-  align-items: center;
-  gap: 0.5rem;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 0.25rem;
 }
 </style>

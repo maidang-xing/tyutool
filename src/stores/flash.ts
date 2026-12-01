@@ -6,6 +6,7 @@ import {
   BAUD_RATE_OPTIONS,
   CHIP_IDS,
   DEFAULT_CHIP_ID,
+  isPortFreeChipId,
 } from "@/features/firmware-flash/constants";
 import {
   chipManifest,
@@ -150,6 +151,8 @@ export const useFlashStore = defineStore("flash", () => {
     appendLog,
     clearLogs,
     copyLogs,
+    copyState: logCopyState,
+    copyMessage: logCopyMessage,
   } = useFlashLog();
 
   const selectedChipLabel = computed(() => {
@@ -172,6 +175,10 @@ export const useFlashStore = defineStore("flash", () => {
     flashPhase,
     flashMessage,
     runningOp,
+    operationResult,
+    beginOperation,
+    clearOperationResult,
+    recordOperationResult,
     currentBackendPhase,
     phaseProgress,
     phaseIndeterminate,
@@ -201,6 +208,46 @@ export const useFlashStore = defineStore("flash", () => {
       }
     },
   });
+
+  const readOutputOpening = ref(false);
+  const readOutputError = ref("");
+  let readOutputGeneration = 0;
+  watch(
+    operationResult,
+    () => {
+      readOutputGeneration++;
+      readOutputOpening.value = false;
+      readOutputError.value = "";
+    },
+    { flush: "sync" },
+  );
+
+  async function openReadOutput(): Promise<void> {
+    const result = operationResult.value;
+    if (
+      !isTauriRuntime() ||
+      readOutputOpening.value ||
+      result?.op !== "read" ||
+      result.status !== "success" ||
+      !result.outputPath
+    )
+      return;
+    const generation = ++readOutputGeneration;
+    readOutputOpening.value = true;
+    readOutputError.value = "";
+    try {
+      const { openPath } = await import("@tauri-apps/plugin-opener");
+      if (generation !== readOutputGeneration) return;
+      await openPath(result.outputPath);
+    } catch (error) {
+      if (generation === readOutputGeneration)
+        readOutputError.value = t("flash.result.openFailed", {
+          msg: error instanceof Error ? error.message : String(error),
+        });
+    } finally {
+      if (generation === readOutputGeneration) readOutputOpening.value = false;
+    }
+  }
 
   const busy = computed(() => flashPhase.value === "running");
 
@@ -264,6 +311,7 @@ export const useFlashStore = defineStore("flash", () => {
     const seg = flashSegments.value[index];
     const startVal = parseHexAddr(seg.startAddr);
     const start = startVal !== null ? Number(startVal) : 0;
+    seg.firmwareSize = fileSize;
     const end = start + fileSize;
     seg.endAddr = `0x${end.toString(16).toUpperCase().padStart(8, "0")}`;
   }
@@ -301,6 +349,7 @@ export const useFlashStore = defineStore("flash", () => {
         });
         if (selected !== null) {
           flashSegments.value[index].firmwarePath = selected;
+          flashSegments.value[index].firmwareSize = undefined;
           try {
             const { invoke } = await import("@tauri-apps/api/core");
             const size = await invoke<number>("get_file_size", {
@@ -323,6 +372,7 @@ export const useFlashStore = defineStore("flash", () => {
       );
       if (result) {
         flashSegments.value[index].firmwarePath = result.path;
+        flashSegments.value[index].firmwareSize = result.file?.size;
         flashSegments.value[index].firmwareFile = result.file;
         if (result.file) updateFlashEndAddr(index, result.file.size);
       }
@@ -338,6 +388,7 @@ export const useFlashStore = defineStore("flash", () => {
     const seg = flashSegments.value[index];
     seg.firmwarePath = file ? file.name : "";
     seg.firmwareFile = file ?? null;
+    seg.firmwareSize = file?.size;
     if (file) {
       updateFlashEndAddr(index, file.size);
     }
@@ -436,28 +487,37 @@ export const useFlashStore = defineStore("flash", () => {
     );
   }
 
-  const { serialPortOptions, refreshDevice, connect, disconnect, deviceReset } =
-    useFlashConnection({
-      selectedSerialPort,
-      selectedChipId,
-      connected,
-      autoConnected,
-      busy,
-      appendLog,
-      onCancelRunningOperation: () => {
-        stopFlash();
-        runningOp.value = null;
-        flashPhase.value = "idle";
-        flashProgress.value = 0;
-        phaseProgress.value = 0;
-        currentBackendPhase.value = null;
-        phaseIndeterminate.value = false;
-        cancelIndeterminateCheck();
-        flashMessage.value = "";
-        appendLog(t("flash.log.operationCancelled"));
-        rLog.info("[Flash] Operation cancelled by user");
-      },
-    });
+  const {
+    serialPortOptions,
+    portsRefreshing,
+    portsRefreshError,
+    portsScanned,
+    refreshDevice,
+    connect,
+    disconnect,
+    deviceReset,
+  } = useFlashConnection({
+    selectedSerialPort,
+    selectedChipId,
+    connected,
+    autoConnected,
+    busy,
+    appendLog,
+    onCancelRunningOperation: () => {
+      clearOperationResult();
+      stopFlash();
+      runningOp.value = null;
+      flashPhase.value = "idle";
+      flashProgress.value = 0;
+      phaseProgress.value = 0;
+      currentBackendPhase.value = null;
+      phaseIndeterminate.value = false;
+      cancelIndeterminateCheck();
+      flashMessage.value = "";
+      appendLog(t("flash.log.operationCancelled"));
+      rLog.info("[Flash] Operation cancelled by user");
+    },
+  });
 
   function opTitle(kind: OpKind): string {
     switch (kind) {
@@ -476,10 +536,17 @@ export const useFlashStore = defineStore("flash", () => {
 
   function buildFlashJob(kind: OpKind): FlashJobPayload {
     const chipId = rustPluginIdForChip(selectedChipId.value);
+    const port =
+      kind === "authorize"
+        ? selectedSerialPort.value === "auto"
+          ? ""
+          : selectedSerialPort.value
+        : selectedSerialPort.value ||
+          (isPortFreeChipId(selectedChipId.value) ? "auto" : "");
     return {
       mode: kind,
       chipId,
-      port: selectedSerialPort.value,
+      port,
       baudRate:
         kind === "authorize"
           ? selectedAuthBaudRate.value
@@ -602,20 +669,9 @@ export const useFlashStore = defineStore("flash", () => {
     }
 
     // ── 1. Input validation ────────────────────────────────────────
-    const vErr = validateOperation(kind, {
-      flashSegments: flashSegments.value,
-      readDir: readDir.value,
-      readFileName: readFileName.value,
-      authorizeUuid: authorizeUuid.value,
-      authorizeAuthKey: authorizeAuthKey.value,
-      selectedSerialPort: selectedSerialPort.value,
-      eraseStartAddr: eraseStartAddr.value,
-      eraseEndAddr: eraseEndAddr.value,
-      readStartAddr: readStartAddr.value,
-      readEndAddr: readEndAddr.value,
-      isTauri: isTauriRuntime(),
-    });
+    const vErr = validateOperation(kind, operationInput.value);
     if (vErr) {
+      clearOperationResult();
       flashMessage.value = vErr.message;
       flashPhase.value = "error";
       appendLog(vErr.logLine);
@@ -722,6 +778,25 @@ export const useFlashStore = defineStore("flash", () => {
     }
 
     // ── 4. Commit to the operation — gives immediate visual feedback ──
+    beginOperation({
+      op: kind,
+      chipId: selectedChipId.value,
+      port: selectedSerialPort.value,
+      baud:
+        kind === "authorize"
+          ? selectedAuthBaudRate.value
+          : selectedBaudRate.value,
+      outputPath:
+        kind === "read"
+          ? isTauriRuntime()
+            ? readFilePath.value
+            : readFileName.value.trim()
+          : null,
+      authRead:
+        kind === "authorize" &&
+        !authorizeUuid.value.trim() &&
+        !authorizeAuthKey.value.trim(),
+    });
     flashPhase.value = "running";
     operationStartTime = Date.now();
     runningOp.value = kind;
@@ -734,14 +809,23 @@ export const useFlashStore = defineStore("flash", () => {
 
     // ── 4b. Auto-connect if not manually connected ─────────────────
     if (!connected.value) {
-      appendLog(
-        t("flash.log.autoConnecting", { port: selectedSerialPort.value }),
-      );
+      const connectPort =
+        kind === "authorize"
+          ? selectedSerialPort.value === "auto"
+            ? ""
+            : selectedSerialPort.value
+          : selectedSerialPort.value ||
+            (isPortFreeChipId(selectedChipId.value) ? "auto" : "");
+      appendLog(t("flash.log.autoConnecting", { port: connectPort }));
       await connect();
       if (!connected.value) {
         // connect() failed (port busy etc.) — error already logged
         flashMessage.value = t("flash.err.portUnavailable");
         flashPhase.value = "error";
+        recordOperationResult(
+          "error",
+          (Date.now() - operationStartTime) / 1000,
+        );
         runningOp.value = null;
         return;
       }
@@ -797,6 +881,8 @@ export const useFlashStore = defineStore("flash", () => {
       try {
         await startOperationTauri(kind);
       } catch (e) {
+        // Done already reduced the outcome and released the port.
+        if (operationResult.value !== null) return;
         cancelIndeterminateCheck();
         currentBackendPhase.value = null;
         phaseIndeterminate.value = false;
@@ -804,6 +890,12 @@ export const useFlashStore = defineStore("flash", () => {
         flashPhase.value = "error";
         const msg = e instanceof Error ? e.message : String(e);
         flashMessage.value = msg;
+        recordOperationResult(
+          "error",
+          operationStartTime === null
+            ? null
+            : (Date.now() - operationStartTime) / 1000,
+        );
         appendLog(t("flash.err.withMsg", { msg }));
         logOperationDuration();
         releaseIfAutoConnected();
@@ -813,6 +905,8 @@ export const useFlashStore = defineStore("flash", () => {
       try {
         await startOperationWs(kind);
       } catch (e) {
+        // A terminal event is followed by rejection for errors and cancellation.
+        if (operationResult.value !== null) return;
         cancelIndeterminateCheck();
         currentBackendPhase.value = null;
         phaseIndeterminate.value = false;
@@ -820,6 +914,12 @@ export const useFlashStore = defineStore("flash", () => {
         flashPhase.value = "error";
         const msg = e instanceof Error ? e.message : String(e);
         flashMessage.value = msg;
+        recordOperationResult(
+          "error",
+          operationStartTime === null
+            ? null
+            : (Date.now() - operationStartTime) / 1000,
+        );
         appendLog(t("flash.err.withMsg", { msg }));
         logOperationDuration();
         releaseIfAutoConnected();
@@ -834,6 +934,7 @@ export const useFlashStore = defineStore("flash", () => {
       return;
     }
     stopFlash();
+    clearOperationResult();
     runningOp.value = null;
     flashPhase.value = "idle";
     flashProgress.value = 0;
@@ -984,34 +1085,52 @@ export const useFlashStore = defineStore("flash", () => {
     );
   }
 
-  const canFlash = computed(() => {
-    if (busy.value || !selectedSerialPort.value) return false;
-    if (selectedChipId.value === AUTH_ONLY_CHIP_ID) return false;
-    return flashSegments.value.every((s) => !!s.firmwarePath.trim());
+  const operationInput = computed(() => ({
+    flashSegments: flashSegments.value,
+    readDir: readDir.value,
+    readFileName: readFileName.value,
+    authorizeUuid: authorizeUuid.value,
+    authorizeAuthKey: authorizeAuthKey.value,
+    selectedSerialPort: selectedSerialPort.value,
+    eraseStartAddr: eraseStartAddr.value,
+    eraseEndAddr: eraseEndAddr.value,
+    readStartAddr: readStartAddr.value,
+    readEndAddr: readEndAddr.value,
+    isTauri: isTauriRuntime(),
+    selectedChipId: selectedChipId.value,
+  }));
+
+  // Button availability and its visible explanation use the same preflight rules.
+  const operationDisabledReasons = computed(() => {
+    const reason = (kind: OpKind): string => {
+      if (busy.value) return t("flash.operationInProgress");
+      if (kind !== "authorize" && selectedChipId.value === AUTH_ONLY_CHIP_ID)
+        return t("flash.authorizationOnlyChip");
+      if (
+        !selectedSerialPort.value &&
+        !(isPortFreeChipId(selectedChipId.value) && kind !== "authorize")
+      )
+        return t("flash.selectPortFirst");
+      if (
+        kind === "authorize" &&
+        (!authorizeUuid.value.trim() || !authorizeAuthKey.value.trim())
+      )
+        return t("flash.err.fillAuth");
+      return validateOperation(kind, operationInput.value)?.message ?? "";
+    };
+    return {
+      flash: reason("flash"),
+      erase: reason("erase"),
+      read: reason("read"),
+      authorize: reason("authorize"),
+    };
   });
 
-  const canErase = computed(
-    () =>
-      !busy.value &&
-      !!selectedSerialPort.value &&
-      selectedChipId.value !== AUTH_ONLY_CHIP_ID,
-  );
-
-  const canRead = computed(
-    () =>
-      !busy.value &&
-      (isTauriRuntime() ? !!readDir.value.trim() : true) &&
-      !!readFileName.value.trim() &&
-      !!selectedSerialPort.value &&
-      selectedChipId.value !== AUTH_ONLY_CHIP_ID,
-  );
-
+  const canFlash = computed(() => !operationDisabledReasons.value.flash);
+  const canErase = computed(() => !operationDisabledReasons.value.erase);
+  const canRead = computed(() => !operationDisabledReasons.value.read);
   const canAuthorize = computed(
-    () =>
-      !busy.value &&
-      !!selectedSerialPort.value &&
-      !!authorizeUuid.value.trim() &&
-      !!authorizeAuthKey.value.trim(),
+    () => !operationDisabledReasons.value.authorize,
   );
 
   /** Read-only auth — only needs a connected port. */
@@ -1039,8 +1158,10 @@ export const useFlashStore = defineStore("flash", () => {
   ]);
 
   return {
+    operationDisabledReasons,
     CHIP_IDS,
     AUTH_CHIP_IDS,
+    isPortFreeChipId,
     SERIAL_PORT_OPTIONS: serialPortOptions,
     BAUD_RATE_OPTIONS,
     activeTab,
@@ -1068,6 +1189,10 @@ export const useFlashStore = defineStore("flash", () => {
     flashProgress,
     flashPhase,
     flashMessage,
+    operationResult,
+    readOutputOpening,
+    readOutputError,
+    openReadOutput,
     runningOp,
     currentBackendPhase,
     phaseProgress,
@@ -1081,6 +1206,8 @@ export const useFlashStore = defineStore("flash", () => {
     appendLog,
     clearLogs,
     copyLogs,
+    logCopyState,
+    logCopyMessage,
     onPickFile,
     onFileChange,
     onPickReadDir,
@@ -1088,6 +1215,9 @@ export const useFlashStore = defineStore("flash", () => {
     addSegment,
     removeSegment,
     refreshDevice,
+    portsRefreshing,
+    portsRefreshError,
+    portsScanned,
     ensureFlashListener,
     connect,
     disconnect,

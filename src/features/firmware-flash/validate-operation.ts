@@ -1,4 +1,5 @@
 import { i18n } from "@/i18n";
+import { isPortFreeChipId } from "@/features/firmware-flash/constants";
 import { validateAddrRange } from "@/features/firmware-flash/hex";
 import type { OpKind } from "@/features/firmware-flash/types";
 
@@ -25,6 +26,7 @@ export interface ValidateOperationInput {
   readStartAddr: string;
   readEndAddr: string;
   isTauri: boolean;
+  selectedChipId?: string;
 }
 
 export interface ValidationFailure {
@@ -32,6 +34,23 @@ export interface ValidationFailure {
   message: string;
   /** Line appended to the log (may differ from `message`). */
   logLine: string;
+}
+
+/** Empty fields are explained by prerequisites; malformed values get field errors. */
+export function authorizeCredentialErrors(
+  uuid: string,
+  authKey: string,
+): { uuid: string; authKey: string } {
+  return {
+    uuid:
+      uuid.trim() && uuid.trim().length !== 20
+        ? t("flash.err.authUuidLen")
+        : "",
+    authKey:
+      authKey.trim() && authKey.trim().length !== 32
+        ? t("flash.err.authKeyLen")
+        : "",
+  };
 }
 
 /** Pre-flight validation for an operation. Returns null when valid.
@@ -70,16 +89,21 @@ export function validateOperation(
         logLine: t("flash.err.fillAuthLog"),
       };
     }
-    if (hasUuid && input.authorizeUuid.trim().length !== 20) {
-      const msg = t("flash.err.authUuidLen");
-      return { message: msg, logLine: t("flash.err.withMsg", { msg }) };
-    }
-    if (hasKey && input.authorizeAuthKey.trim().length !== 32) {
-      const msg = t("flash.err.authKeyLen");
+    const errors = authorizeCredentialErrors(
+      input.authorizeUuid,
+      input.authorizeAuthKey,
+    );
+    const msg = errors.uuid || errors.authKey;
+    if (msg) {
       return { message: msg, logLine: t("flash.err.withMsg", { msg }) };
     }
   }
-  if (!input.selectedSerialPort) {
+  const isPortFreeChip = isPortFreeChipId(input.selectedChipId);
+  const needsSerialPort = !isPortFreeChip || kind === "authorize";
+  if (
+    needsSerialPort &&
+    (!input.selectedSerialPort || input.selectedSerialPort === "auto")
+  ) {
     return {
       message: t("flash.err.deviceDisconnected"),
       logLine: t("flash.err.deviceDisconnectedLog"),

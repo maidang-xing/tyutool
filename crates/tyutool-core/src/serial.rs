@@ -54,13 +54,9 @@ fn is_phantom_port(path: &str, pt: &serialport::SerialPortType) -> bool {
     // On Linux, /dev/ttyS* ports with type Unknown are legacy 8250/16550 UARTs
     // that exist in every kernel config but are rarely wired to anything.
     // Real USB/ACM/PCI serial devices have a known type.
-    if cfg!(target_os = "linux")
+    cfg!(target_os = "linux")
         && matches!(pt, serialport::SerialPortType::Unknown)
         && path.starts_with("/dev/ttyS")
-    {
-        return true;
-    }
-    false
 }
 
 /// macOS lists every device twice as `/dev/tty.*` (dial-in) and `/dev/cu.*` (call-out).
@@ -75,13 +71,10 @@ fn should_list_serial_port_macos(path: &str, pt: &serialport::SerialPortType) ->
     if path.to_ascii_lowercase().contains("bluetooth") {
         return false;
     }
-    if matches!(
+    !matches!(
         pt,
         serialport::SerialPortType::BluetoothPort | serialport::SerialPortType::PciPort
-    ) {
-        return false;
-    }
-    true
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -548,7 +541,14 @@ pub(crate) fn device_reset_serial_port(
 ///   post-flash reset in `plugins::esp::common::run_esp`.
 /// - **GD32VW553**: a plain reset pulse on DTR with BOOT0 released — deliberately *not*
 ///   `plugins::gd32::protocol::enter_isp_mode`, which would leave the part in the boot ROM.
+/// - **RTL8711DAF**: the `BekenBk` RTS pulse (RTS wired to CHIP_EN, as in Realtek's
+///   `Reset.cfg`) — the same reset its flash plugin falls back to for download-mode entry.
 pub fn device_reset_dtr_rts(port: &str, chip_id: &str) -> Result<(), FlashError> {
+    if crate::registry::normalize_chip_id(chip_id).starts_with("JIELI")
+        && (port.trim().is_empty() || port.trim().eq_ignore_ascii_case("auto"))
+    {
+        return crate::plugins::jieli::run_reset(None, None);
+    }
     let mut handle = serialport::new(port, 115_200)
         .timeout(Duration::from_millis(500))
         .open()
@@ -584,6 +584,11 @@ mod hw_reset_tests {
         );
         assert_eq!(
             device_reset_strategy_for_chip("BK7231N", 0),
+            DeviceResetStrategy::BekenBk
+        );
+        // RTS→CHIP_EN pulse, same timing as Realtek's Reset.cfg.
+        assert_eq!(
+            device_reset_strategy_for_chip("RTL8711DAF", 0),
             DeviceResetStrategy::BekenBk
         );
     }

@@ -346,6 +346,87 @@ describe("SerialDebugLogView auto-scroll", () => {
     await flush();
   }
 
+  it("leaves find navigation and dismissal alone during IME confirmation", async () => {
+    const s = useSerialDebugStore();
+    s.lines = [1, 2].map((id) => ({
+      id,
+      direction: "rx" as const,
+      tsMs: id,
+      text: `hit-${id}`,
+    }));
+    mountComponent();
+    await searchFor("hit");
+    const input = host!.querySelector<HTMLInputElement>(".search-input")!;
+    const before = host!.textContent;
+    const beforeMatch = host!.querySelector(
+      ".line-search-current",
+    )?.textContent;
+    for (const key of ["Enter", "Escape"]) {
+      for (const options of [{ isComposing: true }, { keyCode: 229 }]) {
+        const event = new KeyboardEvent("keydown", {
+          key,
+          bubbles: true,
+          cancelable: true,
+          ...options,
+        });
+        input.dispatchEvent(event);
+        await flush();
+        expect(event.defaultPrevented).toBe(false);
+        expect(host!.querySelector(".search-input")).toBe(input);
+        expect(host!.textContent).toBe(before);
+        expect(host!.querySelector(".line-search-current")?.textContent).toBe(
+          beforeMatch,
+        );
+      }
+    }
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    await flush();
+    expect(host!.querySelector(".line-search-current")?.textContent).not.toBe(
+      beforeMatch,
+    );
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flush();
+    expect(host!.querySelector(".search-input")).toBeNull();
+  });
+
+  it("locks export before the save dialog and makes a failed write retryable", async () => {
+    tauriMode.value = true;
+    sessionArchiveTotal = 1;
+    useSerialDebugStore().lines = [
+      { id: 1, direction: "rx", tsMs: 1, text: "live" },
+    ];
+    let release!: (path: string | null) => void;
+    saveDialog.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    invokeTauri.mockImplementation(async (cmd) => {
+      if (cmd === "write_text_file") throw new Error("disk full");
+    });
+    mountComponent();
+    const button = host!.querySelector<HTMLButtonElement>(
+      'button[aria-label="serialDebug.log.saveLog"]',
+    )!;
+    button.click();
+    button.click();
+    await vi.waitFor(() => expect(saveDialog).toHaveBeenCalledTimes(1));
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    release("/tmp/log.txt");
+    await vi.waitFor(() =>
+      expect(host!.textContent).toContain("serialDebug.log.exportFailed"),
+    );
+    expect(button.disabled).toBe(false);
+    invokeTauri.mockResolvedValue(undefined);
+    button.click();
+    await vi.waitFor(() =>
+      expect(host!.textContent).toContain("serialDebug.log.exportSuccess"),
+    );
+    expect(saveDialog).toHaveBeenCalledTimes(2);
+  });
+
   /**
    * Hand the component its viewport geometry. happy-dom never fires a scroll
    * event on its own, and the component reads clientHeight from the scroll
@@ -357,6 +438,76 @@ describe("SerialDebugLogView auto-scroll", () => {
     el.dispatchEvent(new Event("scroll"));
     await flush();
   }
+
+  it("exposes timestamp and direction toggle state to assistive technology", async () => {
+    const s = useSerialDebugStore();
+    mountComponent();
+    await flush();
+
+    const timestamp = host!.querySelector<HTMLButtonElement>(
+      '[aria-label="serialDebug.log.toggleTimestamp"]',
+    )!;
+    const direction = host!.querySelector<HTMLButtonElement>(
+      '[aria-label="serialDebug.log.toggleDirBadge"]',
+    )!;
+
+    expect(timestamp.getAttribute("aria-pressed")).toBe("true");
+    expect(direction.getAttribute("aria-pressed")).toBe("true");
+
+    timestamp.click();
+    await flush();
+    expect(timestamp.getAttribute("aria-pressed")).toBe("false");
+    expect(direction.getAttribute("aria-pressed")).toBe("true");
+
+    direction.click();
+    await flush();
+    expect(direction.getAttribute("aria-pressed")).toBe("false");
+    expect(s.showTimestamp).toBe(false);
+    expect(s.showDirBadge).toBe(false);
+  });
+
+  it("keeps the same rendered live lines while paused even after the ring buffer trims them", async () => {
+    const s = useSerialDebugStore();
+    s.logWindowLines = 500;
+    for (let i = 0; i < 500; i++) appendLine(s, i);
+    mountComponent();
+    await flush();
+    const el = pane();
+    stubGeometry(el);
+    await scrollTo(el, 2400);
+    const before = renderedRows().map((row) => row.textContent);
+    for (let i = 500; i < 1100; i++) appendLine(s, i);
+    await flush();
+    expect(renderedRows().map((row) => row.textContent)).toEqual(before);
+    host!.querySelector<HTMLElement>(".paused-badge")!.click();
+    await flush();
+    expect(host!.textContent).toContain("L1099");
+  });
+
+  it("renders appendChunk previews in ASCII and Hex, then completes them once", async () => {
+    const s = useSerialDebugStore();
+    mountComponent();
+    s.appendChunk({ direction: "rx", tsMs: 7, bytes: [0x3e] });
+    await flush();
+    expect(
+      renderedRows()
+        .map((row) => row.textContent)
+        .join(" "),
+    ).toContain(">");
+
+    hexViewProp.value = true;
+    await flush();
+    expect(mountedDump()).toContain("3e");
+    expect(s.activeDisplayLines()[0].rawBytes).toEqual(Uint8Array.from([0x3e]));
+
+    s.appendChunk({ direction: "rx", tsMs: 8, bytes: [0x41, 0x0a] });
+    await flush();
+    expect(s.lines.filter((line) => line.text === ">A")).toHaveLength(1);
+    expect(
+      s.activeDisplayLines().filter((line) => line.text === ">A"),
+    ).toHaveLength(1);
+    expect(s.lines[0].rawBytes).toEqual(Uint8Array.from([0x3e, 0x41, 0x0a]));
+  });
 
   it("follows new lines while the visible buffer is still growing", async () => {
     const s = useSerialDebugStore();
@@ -688,13 +839,14 @@ describe("SerialDebugLogView auto-scroll", () => {
 
     // User scrolls up: no more scrollTop writes, and the head of the buffer is
     // what is mounted.
+    const pausedRows = fullDumpRows(s.lines);
     await scrollTo(el, 0);
     writes.length = 0;
     for (let i = 210; i < 220; i++) appendLine(s, i);
     await flush();
 
     expect(writes).toEqual([]);
-    expect(mountedWindowStartRow(fullDumpRows(s.lines))).toBe(0);
+    expect(mountedWindowStartRow(pausedRows)).toBe(0);
   });
 
   it("re-measures the hex row height when the font size changes", async () => {
@@ -904,7 +1056,7 @@ describe("SerialDebugLogView auto-scroll", () => {
     expect(host!.textContent).toContain("L199");
   });
 
-  it("leaves history mode again when scrolled back to the end of the archive", async () => {
+  it("keeps history pinned at its end until the user explicitly returns to live", async () => {
     const { s, el } = await mountWithArchive(200, 5000);
     await scrollTo(el, 0);
     await flush();
@@ -914,6 +1066,9 @@ describe("SerialDebugLogView auto-scroll", () => {
     await scrollTo(el, Number.MAX_SAFE_INTEGER);
     await flush();
 
+    expect(s.historyMode).toBe(true);
+    host!.querySelector<HTMLElement>(".paused-badge")!.click();
+    await flush();
     expect(s.historyMode).toBe(false);
     expect(host!.textContent).toContain("L199");
   });
@@ -1530,5 +1685,54 @@ describe("SerialDebugLogView auto-scroll", () => {
     expect(host!.querySelector('[role="alert"]')?.textContent).toContain(
       "serialDebug.log.exportCancelled",
     );
+  });
+  it("opens selection actions from the keyboard, reports copy failure and restores focus", async () => {
+    mountComponent();
+    await flush();
+    const root = host!.querySelector<HTMLElement>('[tabindex="0"]')!;
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "DISPLAY TEXT",
+    } as Selection);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error("Denied")) },
+    });
+    root.focus();
+    root.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ContextMenu",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flush();
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
+    expect(menu).toBeTruthy();
+    expect(menu.contains(document.activeElement)).toBe(true);
+    menu.querySelector<HTMLButtonElement>("button")!.click();
+    await flush();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      "common.copyFailed",
+    );
+    expect(document.activeElement).toBe(root);
+    root.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "F10",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flush();
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flush();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(root);
   });
 });

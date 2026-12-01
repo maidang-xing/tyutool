@@ -2,13 +2,14 @@
 // src/stores/batch-flash-auth.test.ts
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { nextTick } from "vue";
-import { setActivePinia, createPinia } from "pinia";
+import { setActivePinia, createPinia, disposePinia } from "pinia";
 import { i18n } from "@/i18n";
 import { useBatchFlashAuthStore } from "./batch-flash-auth";
 import type { BatchSlotState } from "@/features/batch-flash-auth/types";
 
 vi.mock("@/runtime", () => ({
   isTauriRuntime: () => false,
+  getRuntime: () => "web",
 }));
 
 describe("OTP storage coupling", () => {
@@ -39,9 +40,9 @@ describe("OTP storage coupling", () => {
 describe("opMode", () => {
   beforeEach(() => setActivePinia(createPinia()));
 
-  it("is auth-only by default (chip=esp32, no firmware, no excel)", () => {
+  it("keeps the configured flash-then-auth intent before a firmware is selected", () => {
     const store = useBatchFlashAuthStore();
-    expect(store.opMode).toBe("auth-only");
+    expect(store.opMode).toBe("flash-then-auth");
   });
 
   it("is auth-only when chip=other regardless of firmware and excel", () => {
@@ -52,11 +53,11 @@ describe("opMode", () => {
     expect(store.opMode).toBe("auth-only");
   });
 
-  it("is auth-only when excel selected and chip supports auth, no firmware", () => {
+  it("does not fall back to auth-only when Excel is selected without firmware", () => {
     const store = useBatchFlashAuthStore();
     store.chipId = "esp32";
     store.authConfig.excelPath = "/path/to/auth.xlsx";
-    expect(store.opMode).toBe("auth-only");
+    expect(store.opMode).toBe("flash-then-auth");
   });
 
   it("is flash-then-auth when both firmware and excel are set with supported chip", () => {
@@ -128,10 +129,12 @@ describe("inputsValid", () => {
     expect(store.inputsValid).toBe(false);
   });
 
-  it("is true when excel set, no firmware", () => {
+  it("requires firmware when flashing is enabled, but allows explicit auth-only", () => {
     const store = useBatchFlashAuthStore();
     store.chipId = "esp32";
     store.authConfig.excelPath = "/auth.xlsx";
+    expect(store.inputsValid).toBe(false);
+    store.flashFirmware = false;
     expect(store.inputsValid).toBe(true);
   });
 
@@ -328,7 +331,10 @@ describe("slot state machine", () => {
 });
 
 describe("canStart / canRetry / canCancel", () => {
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    useBatchFlashAuthStore().flashFirmware = false;
+  });
 
   it("canStart is false when no slots", () => {
     const store = useBatchFlashAuthStore();
@@ -367,6 +373,7 @@ describe("canStart / canRetry / canCancel", () => {
     expect(store.commandPrefixValid).toBe(false);
     expect(store.canStart).toBe(false);
     store.firmwarePath = "/fw.bin";
+    store.flashFirmware = true;
     store.authorizeEnabled = false;
     expect(store.canStart).toBe(true);
   });
@@ -451,8 +458,16 @@ describe("canStart / canRetry / canCancel", () => {
     expect(store.canRetry).toBe(false);
   });
 
-  it("canRetry is true when any slot is failed", () => {
+  it("canRetry is true when a slot failed and prerequisites are ready", () => {
     const store = useBatchFlashAuthStore();
+    store.authConfig.excelPath = "/auth.xlsx";
+    store.excelStats = {
+      total: 1,
+      used: 0,
+      inProgress: 0,
+      remaining: 1,
+      invalid: 0,
+    };
     store.addPorts(["COM3"]);
     store.slots[0].status = "failed";
     expect(store.canRetry).toBe(true);
@@ -971,7 +986,20 @@ describe("handleAuthProgress — excelError", () => {
 });
 
 describe("retryFailed", () => {
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(async () => {
+    setActivePinia(createPinia());
+    const store = useBatchFlashAuthStore();
+    store.flashFirmware = false;
+    store.authConfig.excelPath = "/auth.xlsx";
+    await nextTick();
+    store.excelStats = {
+      total: 1,
+      used: 0,
+      inProgress: 0,
+      remaining: 1,
+      invalid: 0,
+    };
+  });
 
   it("clears excelError on failed slot", async () => {
     const store = useBatchFlashAuthStore();
@@ -1014,6 +1042,21 @@ describe("retryFailed", () => {
     store.completionBanner = { kind: "all-success", count: 1 };
     await store.retryFailed();
     expect(store.completionBanner).not.toBeNull();
+  });
+
+  it("keeps failed diagnostics until an active batch finishes before retrying all", async () => {
+    const store = useBatchFlashAuthStore();
+    store.addPorts(["COM3", "COM5"]);
+    store.slots[0].status = "failed";
+    store.slots[0].error = "timeout";
+    store.slots[1].status = "authorizing";
+    expect(store.canRetry).toBe(false);
+    await store.retryFailed();
+    expect(store.slots[0].status).toBe("failed");
+    expect(store.slots[0].error).toBe("timeout");
+    expect(store.slots[1].status).toBe("authorizing");
+    store.slots[1].status = "done";
+    expect(store.canRetry).toBe(true);
   });
 });
 
@@ -1151,7 +1194,20 @@ describe("isBusy computed", () => {
 });
 
 describe("cancelledAfterWrite (B1 OTP-brick safety)", () => {
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(async () => {
+    setActivePinia(createPinia());
+    const store = useBatchFlashAuthStore();
+    store.flashFirmware = false;
+    store.authConfig.excelPath = "/auth.xlsx";
+    await nextTick();
+    store.excelStats = {
+      total: 1,
+      used: 0,
+      inProgress: 0,
+      remaining: 1,
+      invalid: 0,
+    };
+  });
 
   it("handleAuthProgress sets cancelledAfterWrite and emits failed status when payload step is cancelled_after_write", () => {
     const store = useBatchFlashAuthStore();
@@ -1218,7 +1274,20 @@ describe("cancelledAfterWrite (B1 OTP-brick safety)", () => {
 });
 
 describe("writeUncertain (auth command outcome safety)", () => {
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(async () => {
+    setActivePinia(createPinia());
+    const store = useBatchFlashAuthStore();
+    store.flashFirmware = false;
+    store.authConfig.excelPath = "/auth.xlsx";
+    await nextTick();
+    store.excelStats = {
+      total: 1,
+      used: 0,
+      inProgress: 0,
+      remaining: 1,
+      invalid: 0,
+    };
+  });
 
   it("marks a failed auth write as uncertain without claiming user cancellation", () => {
     const store = useBatchFlashAuthStore();
@@ -1300,7 +1369,10 @@ describe("startBatch — firmware toggle in Tauri mode", () => {
       }
       return undefined;
     });
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/stores/batch-flash-auth-workspace", () => ({
       loadBatchFlashAuthWorkspace: vi.fn(),
@@ -1359,7 +1431,10 @@ describe("batch_auth_start rejection — slots must not hang in reading_mac", ()
         return { total: 1, used: 0, inProgress: 0, remaining: 1, invalid: 0 };
       return undefined;
     });
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/stores/batch-flash-auth-workspace", () => ({
       loadBatchFlashAuthWorkspace: vi.fn(),
@@ -1374,6 +1449,7 @@ describe("batch_auth_start rejection — slots must not hang in reading_mac", ()
     const store = useStore();
     store.addPorts(["COM3", "COM5"]);
     store.chipId = "esp32";
+    store.flashFirmware = false;
     store.authConfig.excelPath = "/auth.xlsx";
     store.excelStats = {
       total: 1,
@@ -1444,7 +1520,10 @@ describe("default firmware list — per-chip isolation", () => {
   };
 
   async function setupStore(downloadImpl?: () => Promise<string>) {
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@/stores/batch-flash-auth-workspace", () => ({
       loadBatchFlashAuthWorkspace: vi.fn(),
       saveBatchFlashAuthCumulative: vi.fn(),
@@ -1533,7 +1612,10 @@ describe("autoAssign — stale slot pruning in Tauri mode", () => {
     const invoke = vi
       .fn()
       .mockResolvedValue(currentPorts.map((path) => ({ path })));
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/stores/batch-flash-auth-workspace", () => ({
       loadBatchFlashAuthWorkspace: vi.fn(),
@@ -1570,6 +1652,27 @@ describe("autoAssign — stale slot pruning in Tauri mode", () => {
     store.slots[1].status = "failed";
     await store.autoAssign();
     expect(store.slots.map((s) => s.port)).toEqual(["COM4"]);
+  });
+  it("shows enumeration failure without discarding usable slots", async () => {
+    const store = await setupStore(["COM3"]);
+    await store.autoAssign();
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockRejectedValue(new Error("Scan refused"));
+    await store.autoAssign();
+    expect(store.portsError).toBe("Scan refused");
+    expect(store.portsLoading).toBe(false);
+    expect(store.slots.map((slot) => slot.port)).toEqual(["COM3"]);
+  });
+  it("distinguishes an empty scan from ports removed by filters", async () => {
+    const store = await setupStore(["COM3"]);
+    store.filterConfig.blockedPorts = ["COM3"];
+    await store.autoAssign();
+    expect(store.slots).toHaveLength(0);
+    expect(store.lastScannedPorts).toEqual(["COM3"]);
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockResolvedValue([]);
+    await store.autoAssign();
+    expect(store.lastScannedPorts).toEqual([]);
   });
 });
 
@@ -1665,7 +1768,10 @@ describe("loadPersistedData — legacy lockOtpAfterAuth key does not leak in", (
       saveBatchFlashAuthConfig: vi.fn(),
       saveBatchFlashAuthSharedConfig: vi.fn(),
     }));
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     const { useBatchFlashAuthStore: useStore } =
       await import("./batch-flash-auth");
     const store = useStore();
@@ -1812,7 +1918,10 @@ describe("startAuth — flash-only in Tauri mode", () => {
 
   it("passes authorizeEnabled=false and marks slots flashing without excel checks", async () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/stores/batch-flash-auth-workspace", () => ({
       loadBatchFlashAuthWorkspace: vi.fn(),
@@ -1869,7 +1978,10 @@ describe("port-manager integration", () => {
         return { total: 1, used: 0, inProgress: 0, remaining: 1, invalid: 0 };
       return undefined;
     });
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/composables/confirmDialog", () => ({
       showConfirmDialog: vi.fn().mockResolvedValue(false),
@@ -1902,6 +2014,7 @@ describe("port-manager integration", () => {
     const pm = usePM();
     store.addPorts(["COM3", "COM5"]);
     store.chipId = "esp32";
+    store.flashFirmware = false;
     store.authConfig.excelPath = "/auth.xlsx";
     store.excelStats = {
       total: 1,
@@ -2177,7 +2290,10 @@ describe("port-manager integration", () => {
         return { total: 1, used: 0, inProgress: 0, remaining: 1, invalid: 0 };
       return undefined;
     });
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/composables/confirmDialog", () => ({
       showConfirmDialog: vi.fn().mockResolvedValue(false),
@@ -2198,6 +2314,7 @@ describe("port-manager integration", () => {
     const pm = usePM();
     store.addPorts(["COM3"]);
     store.chipId = "esp32";
+    store.flashFirmware = false;
     store.authConfig.excelPath = "/auth.xlsx";
     store.excelStats = {
       total: 1,
@@ -2222,7 +2339,10 @@ describe("port-manager integration", () => {
         return { total: 1, used: 0, inProgress: 0, remaining: 1, invalid: 0 };
       return undefined;
     });
-    vi.doMock("@/runtime", () => ({ isTauriRuntime: () => true }));
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
     vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
     vi.doMock("@/composables/confirmDialog", () => ({
       showConfirmDialog: vi.fn().mockResolvedValue(false),
@@ -2258,5 +2378,338 @@ describe("port-manager integration", () => {
     readCb!({ payload: { port: "COM3", step: "done" } });
     await nextTick();
     expect(pm.currentOwner("COM3")).toBeNull();
+  });
+});
+
+describe("configured batch prerequisites", () => {
+  let invoke: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    setActivePinia(createPinia());
+    invoke = vi.fn(async (command: string) =>
+      command === "validate_excel_cmd"
+        ? { total: 1, used: 0, inProgress: 0, remaining: 1, invalid: 0 }
+        : undefined,
+    );
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
+    vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
+  });
+
+  async function setup() {
+    const { useBatchFlashAuthStore: useStore } =
+      await import("./batch-flash-auth");
+    const { usePortManagerStore: usePM } = await import("./port-manager");
+    const store = useStore();
+    store.addPorts(["COM31"]);
+    store.authConfig.excelPath = "/auth.xlsx";
+    await vi.waitFor(() => expect(store.excelStats?.remaining).toBe(1));
+    invoke.mockClear();
+    return { store, pm: usePM() };
+  }
+
+  it.each(["startBatch", "startAuth", "retryFailed", "retryPort"] as const)(
+    "%s blocks missing firmware without discarding results or claiming ports",
+    async (action) => {
+      const { store, pm } = await setup();
+      store.slots[0].status = "failed";
+      store.slots[0].error = "Keep this diagnostic";
+      store.completionBanner = { kind: "partial", done: 0, failed: 1 };
+      const before = JSON.stringify(store.slots);
+      const banner = store.completionBanner;
+      await store[action]("COM31");
+      expect(invoke).not.toHaveBeenCalled();
+      expect(JSON.stringify(store.slots)).toBe(before);
+      expect(store.completionBanner).toBe(banner);
+      expect(pm.currentOwner("COM31")).toBeNull();
+      expect(store.canStart).toBe(false);
+      expect(store.canRetry).toBe(false);
+    },
+  );
+
+  it.each(["retryFailed", "retryPort"] as const)(
+    "%s uses the same Excel gates as Start",
+    async (action) => {
+      const { store } = await setup();
+      store.firmwarePath = "/fw.bin";
+      store.slots[0].status = "failed";
+      for (const state of ["pending", "invalid", "exhausted"] as const) {
+        store.excelError = state === "invalid" ? "excel.locked" : null;
+        store.excelStats =
+          state === "pending"
+            ? null
+            : {
+                total: 1,
+                used: 0,
+                inProgress: 0,
+                remaining: state === "exhausted" ? 0 : 1,
+                invalid: 0,
+              };
+        expect(store.canStart).toBe(false);
+        expect(store.canRetry).toBe(false);
+        await store[action]("COM31");
+        expect(invoke).not.toHaveBeenCalled();
+        expect(store.slots[0].status).toBe("failed");
+      }
+    },
+  );
+
+  it("allows a single failed port retry while another port is active", async () => {
+    const { store, pm } = await setup();
+    store.firmwarePath = "/fw.bin";
+    store.slots[0].status = "failed";
+    store.addPorts(["COM33"]);
+    store.slots[1].status = "authorizing";
+    expect(store.canStart).toBe(false);
+    expect(store.canRetry).toBe(false);
+    await store.retryPort("COM31");
+    expect(invoke).toHaveBeenCalledWith("batch_auth_start", {
+      ports: ["COM31"],
+      config: expect.objectContaining({
+        firmwarePath: "/fw.bin",
+        authorizeEnabled: true,
+      }),
+    });
+    expect(store.slots[1].status).toBe("authorizing");
+    expect(pm.currentOwner("COM31")).toBe("batch-auth");
+    store.cleanup();
+  });
+
+  it.each(["other", "gd32vw553", "esp32"])(
+    "keeps true auth-only %s starts available without firmware",
+    async (chip) => {
+      const { store } = await setup();
+      store.chipId = chip;
+      if (chip === "esp32") store.flashFirmware = false;
+      expect(store.opMode).toBe("auth-only");
+      expect(store.canStart).toBe(true);
+      await store.startBatch();
+      expect(invoke).toHaveBeenCalledWith("batch_auth_start", {
+        ports: ["COM31"],
+        config: expect.objectContaining({
+          firmwarePath: undefined,
+          authorizeEnabled: true,
+        }),
+      });
+      store.cleanup();
+    },
+  );
+
+  it("still permits a read probe without firmware or Excel", async () => {
+    const { store } = await setup();
+    store.authConfig.excelPath = "";
+    await nextTick();
+    invoke.mockClear();
+    expect(store.canReadAll).toBe(true);
+    await store.readAll();
+    expect(invoke).toHaveBeenCalledWith("batch_auth_read_ports", {
+      ports: ["COM31"],
+      config: expect.objectContaining({ chipId: "esp32" }),
+    });
+    store.cleanup();
+  });
+});
+
+describe("Excel validation follows the selected file", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    setActivePinia(createPinia());
+  });
+
+  async function setup() {
+    const pending = new Map<
+      string,
+      { resolve: (value: unknown) => void; reject: (error: Error) => void }
+    >();
+    const invoke = vi.fn((cmd: string, args: { path: string }) =>
+      cmd === "validate_excel_cmd"
+        ? new Promise((resolve, reject) =>
+            pending.set(args.path, { resolve, reject }),
+          )
+        : Promise.resolve(undefined),
+    );
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => true,
+      getRuntime: () => "tauri",
+    }));
+    vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
+    const { useBatchFlashAuthStore: useStore } =
+      await import("./batch-flash-auth");
+    const s = useStore();
+    s.flashFirmware = false;
+    s.addPorts(["COM31"]);
+    const select = async (path: string) => {
+      s.authConfig.excelPath = path;
+      await vi.waitFor(() => expect(pending.has(path)).toBe(true));
+    };
+    const stats = (remaining: number) => ({
+      total: remaining,
+      used: 0,
+      inProgress: 0,
+      remaining,
+      invalid: 0,
+    });
+    return { s, pending, select, stats };
+  }
+
+  it("blocks starts and drops old statistics immediately when a new file needs validation", async () => {
+    const { s, pending, select, stats } = await setup();
+    await select("A.xlsx");
+    pending.get("A.xlsx")!.resolve(stats(100));
+    await vi.waitFor(() => expect(s.canStart).toBe(true));
+    await select("B.xlsx");
+    expect(s.canStart).toBe(false);
+    expect(s.excelStats).toBeNull();
+    pending.get("B.xlsx")!.resolve(stats(3));
+    await vi.waitFor(() => expect(s.excelStats?.remaining).toBe(3));
+    s.cleanup();
+  });
+
+  it.each(["success", "failure"])(
+    "ignores a late %s from the previously selected file",
+    async (outcome) => {
+      const { s, pending, select, stats } = await setup();
+      await select("A.xlsx");
+      await select("B.xlsx");
+      pending.get("B.xlsx")!.resolve(stats(3));
+      await vi.waitFor(() => expect(s.excelStats?.remaining).toBe(3));
+      if (outcome === "success") pending.get("A.xlsx")!.resolve(stats(99));
+      else pending.get("A.xlsx")!.reject(new Error("old failure"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(s.excelStats?.remaining).toBe(3);
+      expect(s.excelError).toBeNull();
+      expect(s.canStart).toBe(true);
+      s.cleanup();
+    },
+  );
+
+  it("invalidates an in-flight validation when the selected path is cleared", async () => {
+    const { s, pending, select, stats } = await setup();
+    await select("A.xlsx");
+    s.authConfig.excelPath = "";
+    await nextTick();
+    pending.get("A.xlsx")!.resolve(stats(100));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(s.excelStats).toBeNull();
+    expect(s.canStart).toBe(false);
+    s.cleanup();
+  });
+});
+
+describe("batch serial device notifications", () => {
+  const devices = { enumerate: vi.fn(), stop: vi.fn(), changed: () => {} };
+  let useDeviceStore: typeof useBatchFlashAuthStore;
+  beforeEach(async () => {
+    vi.resetModules();
+    devices.enumerate.mockReset();
+    devices.stop.mockReset();
+    vi.doMock("@/runtime", () => ({
+      isTauriRuntime: () => false,
+      getRuntime: () => "web",
+    }));
+    const { createSerialPortDiscovery } = await vi.importActual<
+      typeof import("@/features/serial-port-indicators/discovery")
+    >("@/features/serial-port-indicators/discovery");
+    vi.doMock("@/features/serial-port-indicators/discovery", () => ({
+      serialPortDiscovery: createSerialPortDiscovery({
+        enumerate: devices.enumerate,
+        async listen(changed) {
+          devices.changed = changed;
+          return devices.stop;
+        },
+      }),
+    }));
+    ({ useBatchFlashAuthStore: useDeviceStore } =
+      await import("./batch-flash-auth"));
+    setActivePinia(createPinia());
+    devices.enumerate.mockResolvedValue([{ path: "COM1" }]);
+  });
+
+  it("updates idle slots, applies filters and preserves active tasks and results", async () => {
+    const store = useDeviceStore();
+    await store.ensureListener();
+    store.addPorts(["COM1", "COM2", "COM3", "COM4"]);
+    store.slots[1].status = "authorizing";
+    store.slots[2].status = "done";
+    store.slots[3].status = "failed";
+    const active = store.slots[1];
+    store.filterConfig.blockedPorts = ["COM6"];
+    devices.enumerate.mockResolvedValue([{ path: "COM5" }, { path: "COM6" }]);
+    devices.changed();
+    await vi.waitFor(() => expect(store.portsLoading).toBe(false));
+    expect(store.slots.map((slot) => slot.port)).toEqual([
+      "COM2",
+      "COM3",
+      "COM4",
+      "COM5",
+    ]);
+    expect(store.slots[0]).toBe(active);
+    expect(store.slots[3].status).toBe("idle");
+    expect(store.lastScannedPorts).toEqual(["COM5", "COM6"]);
+    await store.autoAssign();
+    expect(devices.enumerate).toHaveBeenCalledTimes(1);
+    store.cleanup();
+  });
+
+  it("keeps usable slots on event scan failure and retries on the next event", async () => {
+    const store = useDeviceStore();
+    await store.ensureListener();
+    store.addPorts(["COM1"]);
+    devices.enumerate.mockRejectedValueOnce(new Error("Device scan failed"));
+    devices.changed();
+    await vi.waitFor(() => expect(store.portsError).toBe("Device scan failed"));
+    expect(store.slots.map((slot) => slot.port)).toEqual(["COM1"]);
+    devices.enumerate.mockResolvedValue([]);
+    devices.changed();
+    await vi.waitFor(() => expect(store.slots).toEqual([]));
+    expect(store.portsError).toBe("");
+    store.cleanup();
+  });
+
+  it("preserves a cancelled current-run slot and an uncertain write", async () => {
+    const store = useDeviceStore();
+    await store.ensureListener();
+    store.addPorts(["COM1", "COM2", "COM3"]);
+    store.currentBatchPorts = ["COM1"];
+    store.slots[1].writeUncertain = true;
+    devices.enumerate.mockResolvedValue([]);
+    devices.changed();
+    await vi.waitFor(() => expect(store.portsLoading).toBe(false));
+    expect(store.slots.map((slot) => slot.port)).toEqual(["COM1", "COM2"]);
+    store.cleanup();
+  });
+
+  it("subscribes once and ignores an in-flight scan after cleanup", async () => {
+    const store = useDeviceStore();
+    await store.ensureListener();
+    await store.ensureListener();
+    store.addPorts(["COM1"]);
+    let finish!: (rows: { path: string }[]) => void;
+    devices.enumerate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    devices.changed();
+    expect(devices.enumerate).toHaveBeenCalledTimes(1);
+    store.cleanup();
+    finish([{ path: "COM2" }]);
+    await vi.waitFor(() => expect(devices.stop).toHaveBeenCalledTimes(1));
+    expect(store.slots.map((slot) => slot.port)).toEqual(["COM1"]);
+    devices.changed();
+    expect(devices.enumerate).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases device subscription when the store is disposed", async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = useDeviceStore();
+    await store.ensureListener();
+    disposePinia(pinia);
+    await vi.waitFor(() => expect(devices.stop).toHaveBeenCalledTimes(1));
   });
 });

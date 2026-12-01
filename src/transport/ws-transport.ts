@@ -36,6 +36,38 @@ export interface WsProgressEvent {
 }
 
 export class WsTransport {
+  private serialPortsChanged = new Set<() => void>();
+
+  async onSerialPortsChanged(callback: () => void): Promise<() => void> {
+    this.serialPortsChanged.add(callback);
+    try {
+      const ws = await this.connect();
+      ws.removeEventListener("message", this.handleSerialPortsChanged);
+      ws.addEventListener("message", this.handleSerialPortsChanged);
+    } catch (error) {
+      this.serialPortsChanged.delete(callback);
+      throw error;
+    }
+    return () => {
+      this.serialPortsChanged.delete(callback);
+      if (!this.serialPortsChanged.size) {
+        this.ws?.removeEventListener("message", this.handleSerialPortsChanged);
+      }
+    };
+  }
+
+  private handleSerialPortsChanged = (event: MessageEvent) => {
+    let message: { type?: string };
+    try {
+      message = JSON.parse(event.data as string) as typeof message;
+    } catch {
+      return;
+    }
+    if (message.type === "serial_ports_changed") {
+      for (const callback of this.serialPortsChanged) callback();
+    }
+  };
+
   private ws: WebSocket | null = null;
   private connectPromise: Promise<WebSocket> | null = null;
   private activeSerialDebugChunkHandler: ((ev: MessageEvent) => void) | null =
@@ -70,6 +102,9 @@ export class WsTransport {
     this.connectPromise = new Promise<WebSocket>((resolve, reject) => {
       const url = wsUrl();
       const ws = new WebSocket(url);
+      if (this.serialPortsChanged.size) {
+        ws.addEventListener("message", this.handleSerialPortsChanged);
+      }
       ws.onopen = () => {
         this.ws = ws;
         this.connectPromise = null;
@@ -564,6 +599,27 @@ export class WsTransport {
     const ws = await this.connect();
     const requestId = this.newSerialDebugRequestId("serial-debug-filter-add");
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        ws.removeEventListener("message", handler);
+        ws.removeEventListener("close", onClose);
+        ws.removeEventListener("error", onError);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(
+          new Error(
+            "WebSocket closed before serial-debug filter creation response",
+          ),
+        );
+      };
+      const onError = () => {
+        cleanup();
+        reject(
+          new Error(
+            "WebSocket error before serial-debug filter creation response",
+          ),
+        );
+      };
       const handler = (ev: MessageEvent) => {
         let msg: {
           type: string;
@@ -581,7 +637,7 @@ export class WsTransport {
           return;
         }
         if (msg.type === "error") {
-          ws.removeEventListener("message", handler);
+          cleanup();
           reject(new Error(msg.message ?? "ws error"));
           return;
         }
@@ -590,20 +646,27 @@ export class WsTransport {
           msg.def &&
           msg.stats
         ) {
-          ws.removeEventListener("message", handler);
+          cleanup();
           resolve({ def: msg.def, stats: msg.stats });
         }
       };
       ws.addEventListener("message", handler);
-      ws.send(
-        JSON.stringify({
-          type: "serial_debug_filter_add",
-          keyword,
-          use_regex: useRegex,
-          color,
-          request_id: requestId,
-        }),
-      );
+      ws.addEventListener("close", onClose, { once: true });
+      ws.addEventListener("error", onError, { once: true });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "serial_debug_filter_add",
+            keyword,
+            use_regex: useRegex,
+            color,
+            request_id: requestId,
+          }),
+        );
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -625,6 +688,25 @@ export class WsTransport {
     const ws = await this.connect();
     const requestId = this.newSerialDebugRequestId("serial-debug-filter-page");
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        ws.removeEventListener("message", handler);
+        ws.removeEventListener("close", onClose);
+        ws.removeEventListener("error", onError);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(
+          new Error(
+            "WebSocket closed before serial-debug filter page response",
+          ),
+        );
+      };
+      const onError = () => {
+        cleanup();
+        reject(
+          new Error("WebSocket error before serial-debug filter page response"),
+        );
+      };
       const handler = (ev: MessageEvent) => {
         let msg: {
           type: string;
@@ -641,25 +723,32 @@ export class WsTransport {
           return;
         }
         if (msg.type === "error") {
-          ws.removeEventListener("message", handler);
+          cleanup();
           reject(new Error(msg.message ?? "ws error"));
           return;
         }
         if (msg.type === "serial_debug_filter_page" && msg.page) {
-          ws.removeEventListener("message", handler);
+          cleanup();
           resolve(msg.page);
         }
       };
       ws.addEventListener("message", handler);
-      ws.send(
-        JSON.stringify({
-          type: "serial_debug_filter_read_matches",
-          filter_id: filterId,
-          start,
-          limit,
-          request_id: requestId,
-        }),
-      );
+      ws.addEventListener("close", onClose, { once: true });
+      ws.addEventListener("error", onError, { once: true });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "serial_debug_filter_read_matches",
+            filter_id: filterId,
+            start,
+            limit,
+            request_id: requestId,
+          }),
+        );
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -670,6 +759,27 @@ export class WsTransport {
     const ws = await this.connect();
     const requestId = this.newSerialDebugRequestId("serial-debug-session-page");
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        ws.removeEventListener("message", handler);
+        ws.removeEventListener("close", onClose);
+        ws.removeEventListener("error", onError);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(
+          new Error(
+            "WebSocket closed before serial-debug session page response",
+          ),
+        );
+      };
+      const onError = () => {
+        cleanup();
+        reject(
+          new Error(
+            "WebSocket error before serial-debug session page response",
+          ),
+        );
+      };
       const handler = (ev: MessageEvent) => {
         let msg: {
           type: string;
@@ -686,24 +796,31 @@ export class WsTransport {
           return;
         }
         if (msg.type === "error") {
-          ws.removeEventListener("message", handler);
+          cleanup();
           reject(new Error(msg.message ?? "ws error"));
           return;
         }
         if (msg.type === "serial_debug_session_page" && msg.page) {
-          ws.removeEventListener("message", handler);
+          cleanup();
           resolve(msg.page);
         }
       };
       ws.addEventListener("message", handler);
-      ws.send(
-        JSON.stringify({
-          type: "serial_debug_session_read_page",
-          start,
-          limit,
-          request_id: requestId,
-        }),
-      );
+      ws.addEventListener("close", onClose, { once: true });
+      ws.addEventListener("error", onError, { once: true });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "serial_debug_session_read_page",
+            start,
+            limit,
+            request_id: requestId,
+          }),
+        );
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 }

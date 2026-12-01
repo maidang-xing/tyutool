@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
+import {
+  computed,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onBeforeUnmount,
+  ref,
+  watch,
+} from "vue";
+import { useModalFocus } from "@/composables/useModalFocus";
 import { useI18n } from "vue-i18n";
 import { faCircleNotch } from "@fortawesome/free-solid-svg-icons";
 import { useSerialDebugStore } from "@/stores/serial-debug";
-import { isTauriRuntime } from "@/runtime";
 import {
   formatSerialPortLabel,
   type TauriSerialPortRow,
   tuyaDualSerialHoverTooltip,
 } from "@/utils/serial-port-label";
-import { wsTransport } from "@/transport/ws-transport";
+import { serialPortDiscovery } from "@/features/serial-port-indicators/discovery";
 import { useFlashStore } from "@/stores/flash";
 import {
   AUTH_ONLY_CHIP_ID,
@@ -19,6 +27,7 @@ import {
   type ChipId,
 } from "@/features/firmware-flash/constants";
 import TySelect from "@/components/TySelect.vue";
+import TyBaudRateInput from "@/components/TyBaudRateInput.vue";
 import TyConnectionBar from "@/components/TyConnectionBar.vue";
 import SerialDebugSettingsModal from "./SerialDebugSettingsModal.vue";
 
@@ -48,13 +57,31 @@ const serialPortOptions = computed(() => {
   }
   return allKnownPortRows.value.map((row) => ({
     value: row.path,
-    label: formatSerialPortLabel(row, t),
+    label: availablePortRows.value.some((p) => p.path === row.path)
+      ? formatSerialPortLabel(row, t)
+      : `${row.path} — ${t("serialDebug.conn.portUnavailable")}`,
+    disabled: !availablePortRows.value.some((p) => p.path === row.path),
+    optionTooltip:
+      tuyaDualSerialHoverTooltip(row.usbVid, row.usbPid, row.usbInterface, t) ??
+      undefined,
   }));
 });
-const useCustomBaud = ref(false);
-const customBaudInput = ref("");
+const portsLoading = ref(false);
+const portsError = ref("");
+let portsGeneration = 0;
+const selectedPortAvailable = computed(() =>
+  availablePortRows.value.some((row) => row.path === s.port.trim()),
+);
 const showSettings = ref(false);
 const showRebootTargetDialog = ref(false);
+const rebootDialogRef = ref<HTMLElement | null>(null);
+useModalFocus(
+  rebootDialogRef,
+  () => showRebootTargetDialog.value,
+  () => {
+    showRebootTargetDialog.value = false;
+  },
+);
 const rebootDialogMode = ref<RebootDialogMode>("change");
 const draftRebootControlPort = ref("");
 const draftRebootChipId = ref<ChipId>(DEFAULT_CHIP_ID);
@@ -86,65 +113,77 @@ const rebootChipOptions = computed(() =>
   })),
 );
 
-const baudOptions = computed(() => {
-  const opts = s.commonBaudRates.map((r) => ({
-    value: String(r),
-    label: String(r),
-  }));
-  opts.push({ value: "custom", label: t("serialDebug.conn.customBaud") });
-  return opts;
-});
-
-const selectedBaudValue = computed({
-  get: () => (useCustomBaud.value ? "custom" : String(s.baudRate)),
-  set: (v: string) => {
-    if (v === "custom") {
-      useCustomBaud.value = true;
-      customBaudInput.value = customBaudInput.value || String(s.baudRate);
-      s.customBaudRate = parseInt(customBaudInput.value, 10) || s.baudRate;
-    } else {
-      useCustomBaud.value = false;
+const baudRateValid = ref(true);
+const selectedBaudRate = computed({
+  get: () => s.customBaudRate ?? s.baudRate,
+  set: (value: number) => {
+    if (s.commonBaudRates.some((rate) => rate === value)) {
       s.customBaudRate = null;
-      s.baudRate = parseInt(v, 10);
+      s.baudRate = value;
+    } else {
+      s.customBaudRate = value;
     }
   },
 });
 
-function onCustomBaudInput(v: string): void {
-  customBaudInput.value = v;
-  const n = parseInt(v, 10);
-  s.customBaudRate = Number.isFinite(n) && n > 0 ? n : null;
+const portFeedback = computed(() =>
+  portsError.value
+    ? t("serialDebug.conn.portsFailed", { msg: portsError.value })
+    : s.port && !selectedPortAvailable.value
+      ? t("serialDebug.conn.rememberedUnavailable", { port: s.port })
+      : "",
+);
+const canOpen = computed(
+  () =>
+    !s.opening &&
+    !portsLoading.value &&
+    !portsError.value &&
+    selectedPortAvailable.value &&
+    baudRateValid.value &&
+    selectedBaudRate.value > 0,
+);
+
+function selectAvailablePort(): void {
+  if (s.open || s.opening || selectedPortAvailable.value) return;
+  const preferred =
+    availablePortRows.value.find((row) => row.portRole?.trim() === "log") ??
+    availablePortRows.value[0];
+  if (preferred) s.port = preferred.path;
 }
 
-const canOpen = computed(
-  () => !s.opening && !!s.port.trim() && (s.customBaudRate ?? s.baudRate) > 0,
+watch(
+  () => s.open || s.opening,
+  (busy) => {
+    if (!busy && !portsLoading.value && !portsError.value)
+      selectAvailablePort();
+  },
 );
 
 async function refreshPorts(): Promise<void> {
+  if (portsLoading.value) return;
+  const generation = ++portsGeneration;
+  portsLoading.value = true;
+  portsError.value = "";
   try {
-    if (isTauriRuntime()) {
-      const { invoke } = await import("@tauri-apps/api/core");
-      availablePortRows.value = await invoke<TauriSerialPortRow[]>(
-        "list_serial_ports_cmd",
-      );
-    } else {
-      availablePortRows.value = await wsTransport.listPorts();
-    }
-  } catch {
-    availablePortRows.value = [];
-  }
-  if (allKnownPortRows.value.length > 0) {
-    const exists = allKnownPortRows.value.some((row) => row.path === s.port);
-    if (!exists) {
-      s.port = allKnownPortRows.value[0].path;
-    }
+    const rows = await serialPortDiscovery.listPorts();
+    if (generation !== portsGeneration) return;
+    availablePortRows.value = rows;
+    selectAvailablePort();
+  } catch (error) {
+    if (generation === portsGeneration)
+      portsError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (generation === portsGeneration) portsLoading.value = false;
   }
 }
+onBeforeUnmount(() => {
+  portsGeneration++;
+});
 
 async function toggleOpen(): Promise<void> {
   if (s.open) {
     await s.closePort();
-  } else {
+  } else if (canOpen.value) {
     await s.openPort();
   }
 }
@@ -237,15 +276,31 @@ async function triggerDeviceReset(): Promise<void> {
   );
 }
 
+const stopDeviceNotifications = serialPortDiscovery.subscribe(() => {
+  void refreshPorts();
+});
+onBeforeUnmount(stopDeviceNotifications);
+
 onMounted(() => {
   void refreshPorts();
 });
 
+let firstActivation = true;
 onActivated(() => {
+  // KeepAlive also activates on initial mount, which already scans above.
+  if (firstActivation) {
+    firstActivation = false;
+    return;
+  }
   if (!s.open) void refreshPorts();
 });
 
 onDeactivated(() => {
+  // A scan started for the previous activation must not become the new
+  // activation's result (or error) through the shared pending request.
+  if (portsLoading.value) serialPortDiscovery.invalidate();
+  portsGeneration++;
+  portsLoading.value = false;
   showSettings.value = false;
   showRebootTargetDialog.value = false;
 });
@@ -262,7 +317,9 @@ onDeactivated(() => {
       </div>
     </template>
     <template #status>
-      <p class="conn-section-label">{{ t("serialDebug.conn.port") }}</p>
+      <h1 class="text-sm font-semibold text-[var(--ty-text)]">
+        {{ t("serialDebug.pageTitle") }}
+      </h1>
       <div class="mt-0.5 flex items-center gap-1.5">
         <span
           class="conn-status-dot inline-block size-2 shrink-0 rounded-full"
@@ -282,23 +339,19 @@ onDeactivated(() => {
     </template>
     <template #fields>
       <div class="flex min-w-0 items-center gap-1.5">
-        <label
-          for="sd-port"
-          class="conn-field-label shrink-0 text-xs font-semibold"
-          >{{ t("serialDebug.conn.port") }}</label
-        >
         <TySelect
           id="sd-port"
           v-model="s.port"
           :options="serialPortOptions"
+          :aria-label="t('serialDebug.conn.port')"
+          :aria-describedby="portFeedback ? 'sd-port-feedback' : undefined"
           :placeholder="
             allKnownPortRows.length === 0
               ? t('flash.noPortsPlaceholder')
               : undefined
           "
           :disabled="s.open || s.opening"
-          class="min-w-[12rem]"
-          @open="refreshPorts"
+          class="w-[13rem] min-w-0"
         />
       </div>
 
@@ -308,24 +361,13 @@ onDeactivated(() => {
           class="conn-field-label shrink-0 text-xs font-semibold"
           >{{ t("serialDebug.conn.baud") }}</label
         >
-        <TySelect
+        <TyBaudRateInput
           id="sd-baud"
-          :model-value="selectedBaudValue"
-          :options="baudOptions"
-          :disabled="s.open"
-          @update:model-value="selectedBaudValue = $event"
+          v-model="selectedBaudRate"
+          :options="s.commonBaudRates"
+          :disabled="s.open || s.opening"
+          @validity-change="baudRateValid = $event"
           class="w-[8rem]"
-        />
-        <input
-          v-if="useCustomBaud"
-          type="number"
-          min="1"
-          class="conn-select w-[6.5rem] min-w-0"
-          :value="customBaudInput"
-          :disabled="s.open"
-          @input="
-            (e) => onCustomBaudInput((e.target as HTMLInputElement).value)
-          "
         />
       </div>
     </template>
@@ -414,6 +456,14 @@ onDeactivated(() => {
       </button>
     </template>
   </TyConnectionBar>
+  <p
+    v-if="portFeedback"
+    id="sd-port-feedback"
+    :role="portsError ? 'alert' : 'status'"
+    class="text-xs text-[var(--ty-danger)]"
+  >
+    {{ portFeedback }}
+  </p>
 
   <Teleport to="body">
     <SerialDebugSettingsModal
@@ -424,13 +474,17 @@ onDeactivated(() => {
   <Teleport to="body">
     <div
       v-if="showRebootTargetDialog"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
-      role="dialog"
-      aria-modal="true"
-      :aria-label="t('serialDebug.conn.rebootTargetDialogTitle')"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-[var(--ty-scrim)]"
       @click.self="showRebootTargetDialog = false"
     >
-      <div class="ty-card w-[min(90vw,420px)] overflow-hidden">
+      <div
+        ref="rebootDialogRef"
+        tabindex="-1"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('serialDebug.conn.rebootTargetDialogTitle')"
+        class="ty-card w-[min(90vw,420px)] max-h-[calc(100dvh-2rem)] overflow-y-auto shadow-[var(--ty-overlay-shadow)]"
+      >
         <div
           class="flex items-center justify-between border-b border-[var(--ty-border)] px-4 py-3"
         >
@@ -454,6 +508,7 @@ onDeactivated(() => {
             <TySelect
               v-model="draftRebootControlPort"
               :options="rebootControlPortOptions"
+              :aria-label="t('serialDebug.conn.rebootControlPort')"
             />
           </label>
 
@@ -464,6 +519,7 @@ onDeactivated(() => {
             <TySelect
               v-model="draftRebootChipId"
               :options="rebootChipOptions"
+              :aria-label="t('serialDebug.conn.rebootTargetChip')"
             />
           </label>
         </div>
